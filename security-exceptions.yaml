@@ -20,7 +20,22 @@
 # unfixed Debian advisories of the same report get no exception (same decision): they
 # are non-blocking by policy, the FROM is pinned by digest (#21), and the digest
 # moves when the base tag carries Debian's fixes (#38).
+#
+# #75: CVE-2026-124851 (libzstd1 1.5.7+dfsg-1, HIGH) in the base debian:trixie-slim the
+# Dockerfiles build FROM. The tag's newest build (8aa5a7bf, 2026-11-24) lags Debian's
+# fix; the release stage upgrades to 1.5.7+dfsg-1+deb13u1 from a dated snapshot and
+# fails below it, so the image ships fixed, but the scan reads the FROM. Decided by
+# Jody on #75, 2026-11-29, for the Dockerfiles' bases; it expires on 2026-12-31, or
+# before when the base digest moves to a trixie-slim build carrying deb13u1. A base
+# image's finding is where the image is (its reference), not its Dockerfile, so the
+# entry is scoped to the pinned digest: it stops matching once the relock moves it
+# (then drop it).
 exceptions:
+  - id: CVE-2026-124851
+    where: "image debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0*"
+    reason: "#75, libzstd1 in the base debian:trixie-slim lags Debian's fix; the release stage upgrades to 1.5.7+dfsg-1+deb13u1 at build and fails below it; lapses when the base digest moves to a build carrying deb13u1"
+    decided_by: "jodydadescott (on #75, 2026-11-29)"
+    expires: 2026-12-31
   - id: javascript.lang.security.detect-insecure-websocket.detect-insecure-websocket
     where: src/e2e_stream_trace.rs
     reason: "src/e2e_stream_trace.rs: a #[cfg(test)] end-to-end test's plaintext ws:// to the router it serves itself on 127.0.0.1; no shipped code opens a ws:// connection (#31)"
