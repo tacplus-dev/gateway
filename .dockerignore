@@ -1,4 +1,3 @@
 target/
-!target/release/gateway
 !target/generated-sources/model
 .git/
