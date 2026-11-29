@@ -28,21 +28,23 @@ LABEL org.opencontainers.image.authors="Jody Scott <jody@thescottsweb.com>" \
       org.opencontainers.image.title="Gateway" \
       org.opencontainers.image.description="The edge gateway of a tacplus fleet"
 
-# The base tag lags Debian's fixes by weeks (13.7's, built 2026-11-04, ships
-# zlib1g 1+b1, CVE-2026-85091, and libc6 2.41-12+deb13u4): upgrade it from
+# The base tag lags Debian's fixes by weeks (13.7's, built 2026-11-04, shipped
+# zlib1g 1+b1, CVE-2026-85091, and libc6 2.41-12+deb13u4; 13.8's, built
+# 2026-11-24, ships libzstd1 1.5.7+dfsg-1, CVE-2026-124851): upgrade it from
 # trixie, trixie-updates and trixie-security as snapshot.debian.org dated them,
-# so every build installs the same packages (13.8's), fail the build below the
-# fixed versions (#38), and drop what apt and dpkg write that would date the
-# image (lists, caches, logs). Move the digest once the tag carries them.
-RUN printf 'deb [check-valid-until=no] http://snapshot.debian.org/archive/%s/20261122T120000Z/ %s main\n' \
+# so every build installs the same packages (13.8's, and trixie-security's
+# libzstd1 deb13u1), fail the build below the fixed versions (#38, #75), and
+# drop what apt and dpkg write that would date the image (lists, caches, logs).
+# Move the digest once the tag carries them.
+RUN printf 'deb [check-valid-until=no] http://snapshot.debian.org/archive/%s/20261128T000000Z/ %s main\n' \
       debian trixie debian trixie-updates debian-security trixie-security > /tmp/snapshot.list \
  && apt="apt-get -qq -o Dir::Etc::SourceList=/tmp/snapshot.list -o Dir::Etc::SourceParts=/nonexistent -o Acquire::Retries=3" \
  && $apt update \
  && DEBIAN_FRONTEND=noninteractive $apt upgrade -y --no-install-recommends \
- && for floor in zlib1g=1:1.3.dfsg+really1.3.1-1+deb13u1 libc6=2.41-12+deb13u5; do \
+ && for floor in zlib1g=1:1.3.dfsg+really1.3.1-1+deb13u1 libc6=2.41-12+deb13u5 libzstd1=1.5.7+dfsg-1+deb13u1; do \
       have="$(dpkg-query -W -f='${Version}' "${floor%%=*}")"; \
       dpkg --compare-versions "$have" ge "${floor#*=}" \
-        || { echo "${floor%%=*} $have is older than ${floor#*=} (#38)" >&2; exit 1; }; \
+        || { echo "${floor%%=*} $have is older than ${floor#*=} (#38, #75)" >&2; exit 1; }; \
     done \
  && $apt clean \
  && rm -rf /tmp/snapshot.list /var/lib/apt/lists/* /var/cache/apt/*.bin /var/log/apt/* /var/log/dpkg.log \
