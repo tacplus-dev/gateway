@@ -134,7 +134,7 @@ session through the origin. The gateway's own client is served at
 
 ```bash
 just        # generate + compile
-just gates  # generate (checks it writes only target/), build (debug and release), test
+just gates  # generate (checks it writes only target/), build (debug and release), test, stage the image's webapp-dist/, web-dist/, clients/
 just clean  # remove build artifacts
 just image  # the release image, built twice reproducibly (SOURCE_DATE_EPOCH, rewrite-timestamp), digests compared
 ```

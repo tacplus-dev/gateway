@@ -19,9 +19,10 @@ verify:
 # What every change must pass: regenerate with the floor's compiler (generated
 # code lives only in target/, so generation touching any file git sees is a
 # failure), then build and test the gateway and webapp-login, and build the
-# console against the fleet's merged protos (FLEET_COMMIT). The release
-# build is the binary the image ships (target/release/gateway), and the only
-# build that trips main.rs's compile_error! should dev-bypass ever be on.
+# console against the fleet's merged protos (FLEET_COMMIT), and leave what the
+# image COPYs beside the commit (release-context). The release build is the
+# one the image's build stage runs, and the only build that trips main.rs's
+# compile_error! should dev-bypass ever be on.
 gates:
   #!/usr/bin/env bash
   set -euo pipefail
@@ -33,6 +34,17 @@ gates:
   for want in 'http://snapshot.debian.org/archive/' 'upgrade -y' 'zlib1g=1:1.3.dfsg+really1.3.1-1+deb13u1' 'libc6=2.41-12+deb13u5'; do
     grep -qF -e "$want" <<<"$stage" || { echo "Dockerfile: the release stage's apt step must hold '$want' (#38)" >&2; exit 1; }
   done
+  # The image is built of the commit and what the gates build, for each of its
+  # platforms (looper#287, #75): the binary in a stage on the build image
+  # tacplus.lock pins (move both together), the launcher by release and sha256,
+  # never a binary beside the Dockerfile. The launcher's probe is plaintext:
+  # HEALTH_PORT is the chassis's plaintext health port, not the TLS 8443.
+  pin="$(awk '$1 == "build_image:" { print $2 }' tacplus.lock)"
+  grep -qxF "FROM $pin AS build" Dockerfile || { echo "Dockerfile: the gateway's build stage must be 'FROM $pin AS build', tacplus.lock's build_image (#75)" >&2; exit 1; }
+  for want in 'COPY --from=build /src/target/release/gateway' 'ADD --chmod=0755 --checksum=sha256:${LAUNCHER_SHA256_amd64}' 'ADD --chmod=0755 --checksum=sha256:${LAUNCHER_SHA256_arm64}' 'COPY --from=launcher /launcher-${TARGETARCH}' 'HEALTH_PORT=8444'; do
+    grep -qF -e "$want" Dockerfile || { echo "Dockerfile: must hold '$want' (#75)" >&2; exit 1; }
+  done
+  if grep -vF -e '--from=' Dockerfile | grep -E '^COPY .*(target/release|launcher-linux)'; then echo "Dockerfile: copies a binary from beside it, built for one machine (#75)" >&2; exit 1; fi
   before="$(git status --porcelain)"
   {{TACPLUS}} build --tag latest
   if [[ "$(git status --porcelain)" != "$before" ]]; then
@@ -57,6 +69,23 @@ gates:
   log="$(mktemp)"
   (cd webapp && npm run build) > "$log" 2>&1 || { cat "$log"; echo "webapp: $(grep -c 'error TS' "$log") type error(s), the first: $(grep -m1 'error TS' "$log")" >&2; exit 1; }
   cat "$log"
+  "{{just_executable()}}" release-context
+
+# What the image COPYs beside the commit, as the gates leave it for a release's
+# publish (looper#287, #75): the console they built as webapp-dist/, and a
+# web-dist/ and clients/ holding only a README unless one was staged (the
+# fleet builder stages the fleet's: a release of this repository serves no
+# customer web app and offers no client downloads).
+release-context:
+  #!/usr/bin/env bash
+  set -euo pipefail
+  test -f webapp/dist/index.html || { echo "webapp/dist/index.html not found: build the console first (just gates)" >&2; exit 1; }
+  rm -rf webapp-dist && cp -R webapp/dist webapp-dist
+  for d in web-dist clients; do
+    mkdir -p "$d"
+    [[ -n "$(ls -A "$d")" ]] || echo "Nothing staged: this image's $d/ is empty (just release-context)." > "$d/README"
+  done
+  echo "release-context: webapp-dist/ ($(find webapp-dist -type f | wc -l) files), web-dist/ ($(find web-dist -type f | wc -l)), clients/ ($(find clients -type f | wc -l))"
 
 clean:
   rm -rf target
@@ -81,8 +110,8 @@ webapp fleet_proto:
 # The release image, as the fleet builder builds it (see Dockerfile): twice,
 # from scratch, at the last commit's SOURCE_DATE_EPOCH with rewritten
 # timestamps, failing unless both digests are the same. Needs the Dockerfile's
-# inputs beside it (target/release/gateway, webapp-dist/, web-dist/, clients/,
-# launcher-linux-<arch>).
+# inputs beside it: the generated code and webapp-dist/, web-dist/ and clients/
+# (`just gates` leaves them).
 image:
   #!/usr/bin/env bash
   set -euo pipefail

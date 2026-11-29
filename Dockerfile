@@ -1,10 +1,13 @@
 # Gateway Release Image
-# Layers the pre-built gateway binary onto a minimal runtime image.
+# Builds the gateway for each platform of the image, from the commit and the
+# code `tacplus build` generated (target/generated-sources/model: the fleet's
+# route table when the fleet builder builds it), onto a minimal runtime image.
 # The webapp, the fleet's contributed modules and the clients are installed
 # from disk (not embedded in the binary).
 #
 # Reproducible: every input is pinned (base images by digest, never a tag;
-# Debian's updates by a dated snapshot), the upgrade drops what would date it,
+# Debian's updates by a dated snapshot; the launcher by release and sha256), the
+# upgrade drops what would date it,
 # and adding the 65532 user dates what it writes by SOURCE_DATE_EPOCH (shadow's
 # useradd reads it for /etc/shadow's last change), so the image's digest
 # depends only on its inputs. Build it with a fixed SOURCE_DATE_EPOCH and rewritten timestamps,
@@ -13,6 +16,40 @@
 #
 #   docker buildx build --build-arg SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" \
 #     --output type=image,name=<name>,rewrite-timestamp=true .
+
+# The launcher every service runs under (github.com/tacplus-dev/launcher): PID 1
+# that forwards signals, propagates the exit code, and kills a deadlocked child
+# on gRPC health. It comes from a pinned launcher release, each binary's sha256
+# from that release's checksums.txt: the build fails on any other binary. To move
+# it, change the version and both checksums together (#75, looper#287).
+ARG LAUNCHER_VERSION=v0.1.0
+ARG LAUNCHER_SHA256_amd64=903693ab56879b5a5b54779c3e20efa3ddd5f1269fb0c2274882befb7df69e0f
+ARG LAUNCHER_SHA256_arm64=f07933da11e08812afa87d814ecbd187087f20c2af7f62d0c1d356754643ec16
+
+# Both binaries are fetched and checked in one stage, and the final stage copies
+# its platform's.
+FROM scratch AS launcher
+ARG LAUNCHER_VERSION
+ARG LAUNCHER_SHA256_amd64
+ARG LAUNCHER_SHA256_arm64
+ADD --chmod=0755 --checksum=sha256:${LAUNCHER_SHA256_amd64} \
+    https://github.com/tacplus-dev/launcher/releases/download/${LAUNCHER_VERSION}/launcher-linux-amd64 /launcher-amd64
+ADD --chmod=0755 --checksum=sha256:${LAUNCHER_SHA256_arm64} \
+    https://github.com/tacplus-dev/launcher/releases/download/${LAUNCHER_VERSION}/launcher-linux-arm64 /launcher-arm64
+
+# The binary, built for each platform of the image in the build image tacplus.lock
+# pins (multi-arch, Debian 13.8 like the base below): the gates build for their
+# runner's machine alone, so a binary of theirs cannot ship (#75, looper#287).
+# The generated crates are the gates' (`tacplus build`), as the image's other
+# inputs beside the commit are. `just gates` checks this FROM is tacplus.lock's
+# build_image: move them together.
+FROM ghcr.io/tacplus-dev/tacplus/build:2.6.17@sha256:a198ca1cb062385706eeb6abf066e1be843aecd02c9ef6f6edcdad60eb0d9c7f AS build
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY src src
+COPY dist dist
+COPY target/generated-sources target/generated-sources
+RUN cargo build --release --locked
 
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 
@@ -50,7 +87,7 @@ RUN printf 'deb [check-valid-until=no] http://snapshot.debian.org/archive/%s/202
 
 COPY --from=ghcr.io/grpc-ecosystem/grpc-health-probe:v0.4.63@sha256:1d6cc5716f1c80cbcf97d5bc7eef3cd5bd4c7a7b942c0dc4f533dea70dcb5173 \
      --chmod=0755 /ko-app/grpc-health-probe /usr/local/bin/grpc_health_probe
-COPY --chmod=0755 target/release/gateway /usr/local/bin/gateway
+COPY --from=build /src/target/release/gateway /usr/local/bin/gateway
 
 # The fleet's merged webapp, served from disk via WEB_ROOT (not embedded in the
 # binary): the gateway's own at its root, each contributed module under
@@ -67,12 +104,12 @@ COPY web-dist/ /opt/tacplus/web/
 # /-/clients/<service>/<client>/<os>/<arch> (<service>/<client>/<client>-<os>-<arch>[.exe]).
 COPY clients/ /opt/tacplus/clients/
 
-# Every service runs under the launcher (github.com/tacplus-dev/launcher): PID 1
-# that forwards signals, propagates the exit code, and kills a deadlocked child
-# on gRPC health. The fleet's image pipeline puts the binary beside the Dockerfile.
+# The launcher (its stage above) is PID 1. Its health probe is plaintext
+# (launcher v0.1.0): the gateway's plaintext grpc.health.v1 port is the
+# chassis's health_probe_port (8444), not its TLS listener (8443).
 ARG TARGETARCH
-COPY --chmod=0755 launcher-linux-${TARGETARCH} /usr/local/bin/launcher
-ENV LAUNCH_CMD="gateway" HEALTH_PORT=8443
+COPY --from=launcher /launcher-${TARGETARCH} /usr/local/bin/launcher
+ENV LAUNCH_CMD="gateway" HEALTH_PORT=8444
 # The gateway needs no root: it binds 8443 and 8080 and only reads from disk.
 # It runs as a fixed UID/GID, not a useradd default, so the operator's
 # securityContext (runAsUser/runAsGroup 65532) can name it (#29).
