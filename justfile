@@ -30,6 +30,17 @@ gates:
       grep -qF -e "$want" <<<"$stage" || { echo "$f: the release stage's apt step must hold '$want' (#38, #75)" >&2; exit 1; }
     done
   done
+  # The image is built of the commit and what the gates build, for each of its
+  # platforms (looper#287, #75): the binary in a stage on the build image
+  # tacplus.lock pins (move both together), the launcher by release and sha256,
+  # never a binary beside the Dockerfile. The launcher's probe is plaintext:
+  # HEALTH_PORT is the chassis's plaintext health port, not the TLS 8443.
+  pin="$(awk '$1 == "build_image:" { print $2 }' tacplus.lock)"
+  grep -qxF "FROM $pin AS build" Dockerfile || { echo "Dockerfile: the gateway's build stage must be 'FROM $pin AS build', tacplus.lock's build_image (#75)" >&2; exit 1; }
+  for want in 'COPY --from=build /src/target/release/gateway' 'ADD --chmod=0755 --checksum=sha256:${LAUNCHER_SHA256_amd64}' 'ADD --chmod=0755 --checksum=sha256:${LAUNCHER_SHA256_arm64}' 'COPY --from=launcher /launcher-${TARGETARCH}' 'HEALTH_PORT=8444'; do
+    grep -qF -e "$want" Dockerfile || { echo "Dockerfile: must hold '$want' (#75)" >&2; exit 1; }
+  done
+  if grep -vF -e '--from=' Dockerfile | grep -E '^COPY .*(target/release|launcher-linux)'; then echo "Dockerfile: copies a binary from beside it, built for one machine (#75)" >&2; exit 1; fi
   before="$(git status --porcelain)"
   {{TACPLUS}} build --tag latest
   if [[ "$(git status --porcelain)" != "$before" ]]; then
@@ -40,7 +51,23 @@ gates:
   cargo build --locked --all-targets
   cargo build --locked --release
   cargo test --locked
-  cd webapp-login && npm ci && npm test
+  (cd webapp-login && npm ci && npm test)
+  "{{just_executable()}}" release-context
+
+# What the image COPYs beside the commit, as the gates leave it for a release's
+# publish (looper#287, #75): webapp-dist/, web-dist/ and clients/ as staged
+# (the fleet builder stages the fleet's; `just webapp`, `just stage-web`), each
+# holding only a README when nothing was: this line's gates build no console,
+# so its release serves no webapp of its own, no customer web app and offers no
+# client downloads.
+release-context:
+  #!/usr/bin/env bash
+  set -euo pipefail
+  for d in webapp-dist web-dist clients; do
+    mkdir -p "$d"
+    [[ -n "$(ls -A "$d")" ]] || echo "Nothing staged: this image's $d/ is empty (just release-context)." > "$d/README"
+  done
+  echo "release-context: webapp-dist/ ($(find webapp-dist -type f | wc -l) files), web-dist/ ($(find web-dist -type f | wc -l)), clients/ ($(find clients -type f | wc -l))"
 
 clean:
   rm -rf target
