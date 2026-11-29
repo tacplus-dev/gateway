@@ -16,7 +16,29 @@
 # unfixed Debian advisories of the same report get no exception (same decision): they
 # are non-blocking by policy, the FROM is pinned by digest (#38), and the digest moves
 # when Debian ships their fixes.
+#
+# #75: CVE-2026-124851 (libzstd1 1.5.7+dfsg-1, HIGH) in the base debian:trixie-slim the
+# Dockerfiles build FROM. The tag's newest build (8aa5a7bf, 2026-11-24) lags Debian's
+# fix; the release stage upgrades to 1.5.7+dfsg-1+deb13u1 from a dated snapshot and
+# fails below it, so the image ships fixed, but the scan reads the FROM. Decided by
+# Jody on #75, 2026-11-29, for the Dockerfiles' bases; it expires on 2026-12-31, or
+# before when the base digest moves to a trixie-slim build carrying deb13u1. A base
+# image's finding is where the image is (its reference), not its Dockerfile, so the
+# entry is scoped to the pinned digest: it stops matching once the relock moves it
+# (then drop it).
+# Dockerfile.cross's builder base rust:trixie has the same advisory (libzstd1,
+# libzstd-dev); none of it ships, only the binary leaves that stage (#40).
 exceptions:
+  - id: CVE-2026-124851
+    where: "image debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0*"
+    reason: "#75, libzstd1 in the base debian:trixie-slim lags Debian's fix; the release stage upgrades to 1.5.7+dfsg-1+deb13u1 at build and fails below it; lapses when the base digest moves to a build carrying deb13u1"
+    decided_by: "jodydadescott (on #75, 2026-11-29)"
+    expires: 2026-12-31
+  - id: CVE-2026-124851
+    where: "image rust:trixie:*"
+    reason: "#75, libzstd1 and libzstd-dev in Dockerfile.cross's builder base rust:trixie, which lags Debian's fix; nothing of that stage ships but the gateway binary"
+    decided_by: "jodydadescott (on #75, 2026-11-29)"
+    expires: 2026-12-31
   - id: DS-0026
     reason: "#42, the Dockerfiles have no HEALTHCHECK by design: Kubernetes ignores it, and the pod's probes and the launcher's gRPC health watch on 8443 are the health check"
     decided_by: "jodydadescott (hub on #42, 2026-11-17)"
