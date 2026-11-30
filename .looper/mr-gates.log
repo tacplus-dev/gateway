@@ -1,0 +1,2 @@
+the local build of gateway c3e1732, the gates full on base 6e31de1, in the build image it pins, on this looper VM: its full log is /var/lib/looper-cache/work/gateway/runs/20261130T060910Z-issue-75/builds/20261130T060953Z-2041520341.log
+verdict: success: the gates full passed
