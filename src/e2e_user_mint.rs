@@ -104,6 +104,7 @@ impl UserMint for KernelStandIn {
             tokenrequest_pb::MintDelegateOfflineTokenResponse {
                 code: CODE.to_string(),
                 expires_at_ms: unix_now() * 1000 + 300_000,
+                ..Default::default()
             },
         ))
     }

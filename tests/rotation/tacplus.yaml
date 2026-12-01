@@ -1,0 +1,14 @@
+# The rotation fixture of #68 (tacplus-dev/tacplus#323): tacplus' own
+# cross-test/rotation-clients ViewerService (proto/, copied from tacplus
+# v2.7.2), generated as a Rust server (this file) and a TypeScript client
+# (tacplus-typescript.yaml), which meet through the gateway in
+# src/e2e_rotation_generated.rs. Test-only: it is not the gateway's model or
+# contract. Its pin is the gateway's: tacplus.lock moves with ../../tacplus.lock.
+# proto/dependencies.yaml is the gateway's own, so both resolve alike.
+language: rust
+pkg: com.github.tacplusdev.rotationclients
+src: proto
+output-dir: target/generated-sources
+header: |
+  Copyright (c) 2026 Jody Scott
+  SPDX-License-Identifier: Apache-2.0

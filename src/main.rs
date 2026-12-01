@@ -72,6 +72,12 @@ mod e2e_rotation;
 #[cfg(test)]
 mod e2e_w2s_rotation;
 
+/// End-to-end proof, with a generated backend and a generated client, that
+/// C2S streams of each shape rotate through the gateway across several token
+/// lifetimes, and that another subject's rotation is refused (#68).
+#[cfg(test)]
+mod e2e_rotation_generated;
+
 use std::net::SocketAddr;
 use std::sync::Arc;
 

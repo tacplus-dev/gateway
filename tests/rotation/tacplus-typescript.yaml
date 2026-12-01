@@ -1,0 +1,5 @@
+# The fixture's generated TypeScript client (the c2sm over grpc-js), which
+# rotates its streams on the ViewerServiceRotating sibling: see tacplus.yaml.
+import: tacplus.yaml
+language: typescript
+output-dir: target/typescript

@@ -54,7 +54,10 @@ gates:
   fi
   cargo build --locked --all-targets
   cargo build --locked --release
-  cargo test --locked
+  # Rotation through the gateway with a generated backend and client (#68):
+  # e2e_rotation_generated runs the fixture this builds, and fails without it.
+  "{{just_executable()}}" rotation-fixture
+  GATEWAY_ROTATION_E2E=1 cargo test --locked
   (cd webapp-login && npm ci && npm test)
   # The console's model, generated against the fleet's merged protos, type-checks and builds (#2).
   # webapp/ is a tacplus project of its own, whose pin is the gateway's: they move together.
@@ -86,6 +89,26 @@ release-context:
     [[ -n "$(ls -A "$d")" ]] || echo "Nothing staged: this image's $d/ is empty (just release-context)." > "$d/README"
   done
   echo "release-context: webapp-dist/ ($(find webapp-dist -type f | wc -l) files), web-dist/ ($(find web-dist -type f | wc -l)), clients/ ($(find clients -type f | wc -l))"
+
+# The rotation fixture (tests/rotation, #68): tacplus' ViewerService generated
+# as a Rust server (built as rotation-fixture-server, a workspace of its own)
+# and as a TypeScript client (with the client script beside it), which
+# src/e2e_rotation_generated.rs runs through the gateway. Its pin and its
+# dependencies.yaml are the gateway's: they move together.
+rotation-fixture:
+  #!/usr/bin/env bash
+  set -euo pipefail
+  cmp -s tacplus.lock tests/rotation/tacplus.lock || { echo "tests/rotation/tacplus.lock must be tacplus.lock: move both with \`tacplus pin\`" >&2; exit 1; }
+  cmp -s proto/dependencies.yaml tests/rotation/proto/dependencies.yaml || { echo "tests/rotation/proto/dependencies.yaml must be proto/dependencies.yaml" >&2; exit 1; }
+  cd tests/rotation
+  {{TACPLUS}} build --tag latest
+  {{TACPLUS}} build --tag latest -c tacplus-typescript.yaml
+  cargo build --locked --release --manifest-path server/Cargo.toml --target-dir ../../target/rotation-fixture
+  cd target/typescript/model
+  # The generated client's package carries no lockfile (tacplus' cross-test installs it the same way).
+  npm install --no-audit --no-fund --loglevel=error
+  npm run build
+  cp ../../../rotation_client.mjs .
 
 clean:
   rm -rf target
