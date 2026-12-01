@@ -109,7 +109,7 @@ impl TenantEcho for Instance {
             while let Ok(Some(frame)) = inbound.message().await {
                 let tenant = frame.tenant.clone();
                 frames.lock().expect("frames").push(frame);
-                if tx.send(Ok(McpResponse { payload: tenant })).await.is_err() {
+                if tx.send(Ok(McpResponse { payload: tenant, ..Default::default() })).await.is_err() {
                     return;
                 }
             }
@@ -312,6 +312,7 @@ fn frame(payload: &str, tenant: &str) -> McpRequest {
     McpRequest {
         payload: payload.to_string(),
         tenant: tenant.to_string(),
+        ..Default::default()
     }
 }
 

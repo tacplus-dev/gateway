@@ -1327,6 +1327,7 @@ mod tests {
         prost::Message::encode_to_vec(&gateway_model::types::sys::mcp::McpRequest {
             payload: payload.to_string(),
             tenant: tenant.to_string(),
+            ..Default::default()
         })
     }
 

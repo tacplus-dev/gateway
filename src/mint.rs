@@ -94,6 +94,7 @@ impl GatewayMintService {
     fn build_jwks(&self) -> Jwks {
         Jwks {
             keys: self.auth.get_raw_jwks(),
+            ..Default::default()
         }
     }
 }

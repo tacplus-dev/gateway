@@ -68,39 +68,35 @@ const OPEN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// envelope carries the id and nothing else.
 const MAX_FIRST_ENVELOPE_BYTES: usize = 64 * 1024;
 
-/// `rotation.Envelope` (tacplus `sys/rotation.proto`, field numbers frozen).
-/// Declared here, as `TraceProbe` is, because the pinned tacplus generates no
-/// `sys/rotation` types into the gateway's model.
-#[derive(Clone, PartialEq, prost::Message)]
-pub(crate) struct Envelope {
-    #[prost(bytes = "vec", tag = "1")]
-    pub payload: Vec<u8>,
-    #[prost(bool, tag = "2")]
-    pub last: bool,
-    #[prost(string, tag = "3")]
-    pub session_id: String,
-    #[prost(bytes = "vec", tag = "4")]
-    pub cursor: Vec<u8>,
-    #[prost(bool, tag = "5")]
-    pub fin: bool,
-}
+/// `rotation.Envelope` (tacplus `sys/rotation.proto`), as the generated
+/// clients and servers put it on the wire.
+pub(crate) use gateway_model::types::sys::rotation::Envelope;
 
-impl Envelope {
+/// What an envelope is on a leg.
+pub(crate) trait EnvelopeKind {
     /// One message of the plain rpc: an envelope with neither last, fin nor
     /// a session id.
+    fn is_message(&self) -> bool;
+
+    /// After a leg's first envelope none carries a session id or a cursor,
+    /// and a control envelope carries no payload.
+    fn malformed(&self) -> bool;
+
+    /// A leg's first envelope carries a session id (or none) and nothing else.
+    fn opens_a_leg(&self) -> bool;
+}
+
+impl EnvelopeKind for Envelope {
     fn is_message(&self) -> bool {
         !self.last && !self.fin && self.session_id.is_empty()
     }
 
-    /// After a leg's first envelope none carries a session id or a cursor,
-    /// and a control envelope carries no payload.
     fn malformed(&self) -> bool {
         !self.session_id.is_empty()
             || !self.cursor.is_empty()
             || (!self.is_message() && !self.payload.is_empty())
     }
 
-    /// A leg's first envelope carries a session id (or none) and nothing else.
     fn opens_a_leg(&self) -> bool {
         self.payload.is_empty() && !self.last && !self.fin && self.cursor.is_empty()
     }
