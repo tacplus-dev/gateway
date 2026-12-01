@@ -297,6 +297,13 @@ impl Sessions {
     pub(crate) fn len(&self) -> usize {
         self.sessions.lock().unwrap().len()
     }
+
+    /// Test-only: drops every session, so that a rotation onto one names a
+    /// session this gateway does not hold.
+    #[cfg(test)]
+    pub(crate) fn forget(&self) {
+        self.sessions.lock().unwrap().clear();
+    }
 }
 
 /// An SSE stream's hold on its session (`Sessions::carry`); dropping it lets

@@ -1,0 +1,30 @@
+# The generated ViewerService of the rotation fixture (../tacplus.yaml) as a
+# process: two instances of the generated server with its rotating sibling,
+# and the control endpoint its client asks for tokens and handler ends.
+# src/e2e_rotation_generated.rs runs it behind the gateway (#68).
+#
+# A workspace of its own: the fixture's generated chassis crates have the
+# names of the gateway model's (jwk, token, rotation, ...), and one lockfile
+# cannot hold both.
+[package]
+name = "rotation-fixture-server"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+rotationclients-model = { path = "../target/generated-sources/model" }
+grpcserver = { path = "../target/generated-sources/model/chassis/grpcserver" }
+jwk = { path = "../target/generated-sources/model/chassis/jwk" }
+key = { path = "../target/generated-sources/model/chassis/key" }
+servicemanager = { path = "../target/generated-sources/model/chassis/servicemanager" }
+token = { path = "../target/generated-sources/model/chassis/token" }
+axum = "0.8"
+rustls = { version = "0.23", features = ["ring"], default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+tokio-stream = { version = "0.1", features = ["net"] }
+tonic = "0.14"
