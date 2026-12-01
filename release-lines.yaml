@@ -1,0 +1,8 @@
+# The release lines gateway retired before their year (tacplus-dev/tacplus
+# docs/VERSIONING.md gives a minor twelve months; only Jody retires one
+# earlier). A retired line takes no backport and no patch release, and the
+# branch release builds it no more (tacplus-dev/looper#292); its branch stays
+# for its tags' history. Each entry: the branch, the date and the decision.
+retired:
+  release/0.1: "2026-12-01, Jody: no external release exists, and an obsolete internal line is not patched; the fleet (fleet-seatrials fleet.lock) runs gateway 0.3.1"
+  release/0.2: "2026-12-01, Jody: no external release exists, and an obsolete internal line is not patched; the fleet (fleet-seatrials fleet.lock) runs gateway 0.3.1"
