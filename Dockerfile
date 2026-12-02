@@ -43,7 +43,7 @@ ADD --chmod=0755 --checksum=sha256:${LAUNCHER_SHA256_arm64} \
 # The generated crates are the gates' (`tacplus build`), as the image's other
 # inputs beside the commit are. `just gates` checks this FROM is tacplus.lock's
 # build_image: move them together.
-FROM ghcr.io/tacplus-dev/tacplus/build:2.6.14@sha256:3ce0f7c5ef5564f12386b9c82665534b03239005daa08ee0c566fdf60ba79196 AS build
+FROM ghcr.io/tacplus-dev/tacplus/build:2.6.17@sha256:a198ca1cb062385706eeb6abf066e1be843aecd02c9ef6f6edcdad60eb0d9c7f AS build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY src src
