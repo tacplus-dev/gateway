@@ -10,9 +10,10 @@ depends:
   - kernel
 # Test-time needs, not the contract: the form_post end-to-end test stands in
 # for oauth.Auth, and registry.rs pins the fleet's tenant-owned services
-# (tenantecho and doppelganger declare it).
+# (tenantecho and doppelganger declare it). oauth stays on its 0.1 line: from
+# 0.2.1 it needs tacplus 2.7, and this line runs 2.6 (#92).
 test-depends:
-  - oauth
+  - oauth@0.1
   - tenantecho
   - doppelganger
 header: |
