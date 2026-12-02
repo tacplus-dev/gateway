@@ -13,15 +13,17 @@ depends:
 # (tenantecho and doppelganger declare it).
 # This line runs tacplus 2.6, and a dependency unpinned here resolves to its
 # main, so the lines below hold each dependency whose main has moved past 2.6
-# to its last line on 2.6 (#92): oauth (2.7 from 0.2.1), and opa and llmproxy,
-# which kernel and doppelganger depend on unpinned (2.8). A name is resolved
-# once, the first time it is met, and this project's own names come first.
+# to its last line on 2.6 (#92): oauth (2.7 from 0.2.1), and opa, llmproxy and
+# coop, which kernel, doppelganger and tenantecho depend on unpinned (2.8). A
+# name is resolved once, the first time it is met, and this project's own
+# names come first.
 test-depends:
   - oauth@0.1
   - tenantecho
   - doppelganger
   - opa@0.3
   - llmproxy@0.1
+  - coop@0.1
 header: |
   Copyright (c) 2026 Jody Scott
   SPDX-License-Identifier: Apache-2.0
