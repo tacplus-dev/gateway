@@ -532,7 +532,7 @@ pub(crate) async fn handle(
             )
         }
         Err(e) => {
-            tracing::error!(error = %e, service = service_id, path = %path, "gRPC proxy error");
+            tracing::error!(error = %crate::resolver::error_chain(&e), service = service_id, path = %path, "gRPC proxy error");
             tonic_status_to_response(tonic::Status::unavailable("backend unavailable"))
         }
     }
