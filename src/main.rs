@@ -66,6 +66,11 @@ mod e2e_stream_trace;
 #[cfg(test)]
 mod e2e_rotation;
 
+/// End-to-end proof that a backend call silent past a Go server's keepalive
+/// `MinTime` draws no ping strike, so is not torn down `too_many_pings` (#99).
+#[cfg(test)]
+mod e2e_keepalive;
+
 use std::net::SocketAddr;
 use std::sync::Arc;
 
