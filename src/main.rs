@@ -23,6 +23,7 @@ mod rotation;
 mod plain_http;
 mod spa;
 mod tls;
+mod trace_param;
 
 /// End-to-end proof that a call to a tenant-owned service is routed to the
 /// instance of the tenant its request names, and that every other service is
@@ -59,6 +60,13 @@ mod e2e_mint_trace;
 /// caller's trace_id to the backend.
 #[cfg(test)]
 mod e2e_stream_trace;
+
+/// End-to-end proof of the `?trace_id=` entry point (#101): a verified trace
+/// token's request reaches its backend on that trace and nobody else's does,
+/// another trace in the body is refused, and the parameter never reaches the
+/// logs or the forwarded URI.
+#[cfg(test)]
+mod e2e_trace_param;
 
 /// End-to-end proof that a rotated C2S stream reaches the backend instance
 /// that issued its session, across several token lifetimes, and that only
@@ -419,7 +427,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         // HSTS on everything served over TLS. Outermost on purpose: the header
         // is a statement about the origin, so it has to be on the response the
         // browser actually gets, whichever half of the router produced it.
-        .layer(axum::middleware::from_fn(plain_http::hsts));
+        .layer(axum::middleware::from_fn(plain_http::hsts))
+        // `?trace_id=` comes off every URI here, before anything routes,
+        // forwards or logs it, and every response is `no-referrer` (#101).
+        .layer(axum::middleware::from_fn(trace_param::strip));
     let app: limits::EdgeService<hyper::body::Incoming> =
         limits::with_edge_limits(app, &edge_limits);
 

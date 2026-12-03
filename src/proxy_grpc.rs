@@ -75,9 +75,9 @@ pub(crate) fn is_mcp_carrier(route: &gateway_model::s2sm::rest_dispatch::RouteIn
 /// message without full deserialization. prost skips unknown fields,
 /// so this works on any message type that has trace_id at field 200.
 #[derive(prost::Message)]
-struct TraceProbe {
+pub(crate) struct TraceProbe {
     #[prost(string, tag = "200")]
-    trace_id: String,
+    pub(crate) trace_id: String,
 }
 
 /// Proxy state shared across gRPC proxy handlers.
