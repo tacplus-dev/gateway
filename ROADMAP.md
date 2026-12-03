@@ -18,6 +18,7 @@ Also serves the sign-in webapp. Unreleased; tacplus floor 2.5 (#18).
 - Release v0.3.0 from main: the first tag that serves fleet contributions under /-/ (#21), for tacplus-dev/tacplus#195's `tacplus fleet gateway` (#61). Hub, on Jody's standing authority (parent tacplus#195 approved), 2026-11-23.
 - Rotate W2S streams (SSE, WebSocket) through the gateway on the backend's Rotating sibling (#67). Hub, on its recommendation with Jody's standing agreement (tp-act-on-recommendations), 2026-11-26.
 - e2e rotation with a generated C2S backend and generated client through the gateway (#68). Hub, on its recommendation with Jody's standing agreement (tp-act-on-recommendations), 2026-11-26.
+- Inherited (looper#264): tacplus.yaml: declare fleet-built: true (a fleet builds gateway against its merged protos) (#102), the other half of tacplus-dev/tacplus#1038, which is approved; its approval came with it (looper#342). The looper, 2026-12-03.
 
 ## Later
 - Image: grpc-health-probe v0.4.48 to v0.4.60 (#11; blocked on #14)
