@@ -6,3 +6,5 @@ export { mountSignIn, providerIcon } from './page.js';
 export type { Brand } from './page.js';
 export { fleetApps } from './apps.js';
 export type { FleetApp } from './apps.js';
+export { attachTrace, traceFromLocation, endTrace, isTraceToken, mountTraceIcon } from './trace.js';
+export type { TraceSource, TraceEventView, TraceWindow, TraceLocationWindow } from './trace.js';

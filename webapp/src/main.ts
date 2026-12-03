@@ -8,7 +8,7 @@
 // hands them to the library through its small interfaces; the library itself
 // imports no generated code.
 import { create } from '@bufbuild/protobuf';
-import { ConfirmNeeded, SignIn, fleetApps, mountSignIn, type AccountManager, type AccountMerger, type LoginAuth, type ProofRevoker } from '@tacplus-dev/webapp-login';
+import { ConfirmNeeded, SignIn, attachTrace, fleetApps, mountSignIn, traceFromLocation, type AccountManager, type AccountMerger, type LoginAuth, type ProofRevoker } from '@tacplus-dev/webapp-login';
 import { MintTokenProvider, ServiceManager, W2SError } from '../model/w2sm/index.js';
 import {
   DeleteAccountRequestSchema,
@@ -24,6 +24,12 @@ import {
   LogoutRequestSchema,
 } from '../model/types/services/oauth/services/index.js';
 import { TraceRequestSchema } from '../model/types/sys/trace/index.js';
+
+// A link with ?trace_id=<trace token> (sent by whoever watches the trace) puts
+// this tab's calls on that trace (#101): taken off the address bar, kept for
+// the tab, and attached to every call to the gateway, before the first.
+const linkTrace = traceFromLocation();
+if (linkTrace) attachTrace(linkTrace);
 
 // Same origin: the gateway serves this page and every route it calls.
 const sm = new ServiceManager({ gatewayUrl: '' });

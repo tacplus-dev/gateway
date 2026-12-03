@@ -22,6 +22,7 @@ use gateway_model::types::sys::x509::x509::X509Cert;
 use crate::auth::GatewayAuth;
 use crate::proxy_grpc::{self, ProxyState};
 use crate::rotation::{Carrier, Received, W2sLeg};
+use crate::trace_param::{self, TraceParam};
 
 const MAX_JSON_BODY_BYTES: usize = 10 * 1024 * 1024;
 
@@ -193,6 +194,10 @@ async fn fallback(
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| Uuid::new_v4().to_string());
             tracing::info!(path = %path, spiffe_path = %spiffe_path, request_id = %request_id, "SPIFFE path routing");
+            let trace = match request_trace(&state.auth, &parts.extensions) {
+                Ok(trace) => trace,
+                Err(refused) => return refused,
+            };
             let body_bytes = match read_body_for_method(&parts.method, body).await {
                 Ok(bytes) => bytes,
                 Err(response) => return response,
@@ -203,7 +208,7 @@ async fn fallback(
                 &body_bytes,
                 auth_header_value,
                 &request_id,
-                false,
+                trace.as_deref(),
             )
             .await;
         }
@@ -228,6 +233,46 @@ async fn spa_or_not_found(
         format!("{{\"error\":\"unknown route: {}\"}}", uri.path()),
     )
         .into_response()
+}
+
+/// The trace a request's `?trace_id=` attaches it to (#101), which the edge
+/// took off its URI (`trace_param::strip`): `None` without one, or for a token
+/// that does not verify (dropped silently); a malformed value is refused,
+/// `400` / `INVALID_ARGUMENT`, without repeating it.
+fn request_trace(
+    auth: &GatewayAuth,
+    extensions: &http::Extensions,
+) -> Result<Option<String>, axum::response::Response> {
+    match extensions.get::<TraceParam>() {
+        None => Ok(None),
+        Some(TraceParam::Malformed) => Err(grpc_json_error_response(
+            tonic::Code::InvalidArgument as i32,
+            trace_param::MALFORMED,
+        )),
+        Some(TraceParam::Token(token)) => Ok(auth.trace_of(token)),
+    }
+}
+
+/// A request's proto from its JSON, on the trace its `?trace_id=` named
+/// (`trace_param::attach`). A body that is not the method's request, or that
+/// names another trace, is refused `400`.
+fn request_proto(
+    grpc_path: &str,
+    json_body: &[u8],
+    trace: Option<&str>,
+) -> Result<Vec<u8>, axum::response::Response> {
+    let proto_bytes =
+        gateway_model::s2sm::proxy_dispatch::request_json_to_proto(grpc_path, json_body).map_err(
+            |e| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    format!("{{\"error\":\"invalid request body: {}\"}}", e),
+                )
+                    .into_response()
+            },
+        )?;
+    trace_param::attach(proto_bytes, trace)
+        .map_err(|status| grpc_json_error_response(status.code() as i32, status.message()))
 }
 
 /// REST→gRPC handler. Converts JSON to proto, delegates to proxy_grpc,
@@ -268,13 +313,18 @@ async fn rest_handler(
             .into_response();
     };
 
+    let trace = match request_trace(&state.auth, &parts.extensions) {
+        Ok(trace) => trace,
+        Err(refused) => return refused,
+    };
+
     if route.client_streaming {
         if let Ok(ws) = WebSocketUpgrade::from_request_parts(&mut parts, &state).await {
             let state = Arc::clone(&state);
             let auth_header = auth_header_value.clone();
             return ws
                 .on_upgrade(move |socket| {
-                    handle_websocket_stream(socket, state, route, auth_header, request_id)
+                    handle_websocket_stream(socket, state, route, auth_header, request_id, trace)
                 })
                 .into_response();
         }
@@ -319,6 +369,7 @@ async fn rest_handler(
             &body_bytes,
             auth_header_value.as_deref(),
             &request_id,
+            trace.as_deref(),
         )
         .await;
     }
@@ -333,6 +384,7 @@ async fn rest_handler(
                     &body_bytes,
                     auth_header_value.as_deref(),
                     &request_id,
+                    trace.as_deref(),
                 )
                 .await
             }
@@ -342,6 +394,7 @@ async fn rest_handler(
                     route.grpc_path,
                     &body_bytes,
                     auth_header_value.as_deref(),
+                    trace.as_deref(),
                 )
                 .await
             }
@@ -354,6 +407,7 @@ async fn rest_handler(
             body_bytes,
             auth_header_value.as_deref(),
             &request_id,
+            trace.as_deref(),
         )
         .await
     }
@@ -370,6 +424,7 @@ pub(crate) async fn dispatch_unary(
     body: Vec<u8>,
     auth_header: Option<&str>,
     request_id: &str,
+    trace: Option<&str>,
 ) -> axum::response::Response {
     let json_body = match rest_dispatch::form_body_to_json(route, content_type, body).await {
         Ok(json) => json,
@@ -391,7 +446,7 @@ pub(crate) async fn dispatch_unary(
         &json_body,
         auth_header,
         request_id,
-        false,
+        trace,
     )
     .await;
     // An error stays the JSON error it already is: there is no URL to send the
@@ -536,7 +591,7 @@ fn grpc_message_from_headers(headers: &http::HeaderMap) -> String {
 
 /// `grpc-message` is percent-encoded (the gRPC HTTP/2 protocol: every byte
 /// outside printable ASCII, and `%`, as `%XX`); a malformed escape stays as sent.
-fn percent_decode(s: &str) -> String {
+pub(crate) fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -620,20 +675,13 @@ async fn dispatch_via_proxy(
     json_body: &[u8],
     auth_header: Option<&str>,
     request_id: &str,
-    _is_streaming: bool,
+    trace: Option<&str>,
 ) -> axum::response::Response {
-    // 1. Convert JSON to proto bytes.
-    let proto_bytes =
-        match gateway_model::s2sm::proxy_dispatch::request_json_to_proto(grpc_path, json_body) {
-            Ok(b) => b,
-            Err(e) => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    format!("{{\"error\":\"invalid request body: {}\"}}", e),
-                )
-                    .into_response();
-            }
-        };
+    // 1. Convert JSON to proto bytes, on the request's trace.
+    let proto_bytes = match request_proto(grpc_path, json_body, trace) {
+        Ok(b) => b,
+        Err(refused) => return refused,
+    };
 
     // 2. Frame as gRPC.
     let grpc_body = proxy_grpc::frame_grpc(&proto_bytes);
@@ -744,19 +792,13 @@ async fn dispatch_stream_via_proxy(
     grpc_path: &str,
     json_body: &[u8],
     auth_header: Option<&str>,
+    trace: Option<&str>,
 ) -> axum::response::Response {
-    // Convert JSON to proto, frame as gRPC, build request.
-    let proto_bytes =
-        match gateway_model::s2sm::proxy_dispatch::request_json_to_proto(grpc_path, json_body) {
-            Ok(b) => b,
-            Err(e) => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    format!("{{\"error\":\"invalid request body: {}\"}}", e),
-                )
-                    .into_response();
-            }
-        };
+    // Convert JSON to proto (on the request's trace), frame as gRPC, build request.
+    let proto_bytes = match request_proto(grpc_path, json_body, trace) {
+        Ok(b) => b,
+        Err(refused) => return refused,
+    };
 
     let grpc_body = proxy_grpc::frame_grpc(&proto_bytes);
 
@@ -853,6 +895,7 @@ async fn dispatch_rotating_stream(
     json_body: &[u8],
     auth_header: Option<&str>,
     request_id: &str,
+    trace: Option<&str>,
 ) -> axum::response::Response {
     let session = match session.to_str() {
         Ok(session) if !session.is_empty() => session,
@@ -862,21 +905,12 @@ async fn dispatch_rotating_stream(
         // An auth-disabled method has no subject to bind a session to, so
         // nothing could rotate onto it: it is served as it always was.
         if matches!(route.auth_policy, AuthPolicy::NoAuth) {
-            return dispatch_stream_via_proxy(state, route.grpc_path, json_body, auth_header)
+            return dispatch_stream_via_proxy(state, route.grpc_path, json_body, auth_header, trace)
                 .await;
         }
-        let proto_bytes = match gateway_model::s2sm::proxy_dispatch::request_json_to_proto(
-            route.grpc_path,
-            json_body,
-        ) {
+        let proto_bytes = match request_proto(route.grpc_path, json_body, trace) {
             Ok(b) => b,
-            Err(e) => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    format!("{{\"error\":\"invalid request body: {}\"}}", e),
-                )
-                    .into_response();
-            }
+            Err(refused) => return refused,
         };
         match W2sLeg::open(&state.proxy, route, auth_header, request_id, "").await {
             Ok(leg) => {
@@ -885,7 +919,7 @@ async fn dispatch_rotating_stream(
                 leg
             }
             Err(status) if status.code() == tonic::Code::Unimplemented => {
-                return dispatch_stream_via_proxy(state, route.grpc_path, json_body, auth_header)
+                return dispatch_stream_via_proxy(state, route.grpc_path, json_body, auth_header, trace)
                     .await;
             }
             Err(status) => {
@@ -895,7 +929,8 @@ async fn dispatch_rotating_stream(
         }
     } else {
         // trace: a rotation's leg carries no message, so no trace_id: the
-        // session's request (and its trace_id) went on the opening leg.
+        // session's request (and its trace_id) went on the opening leg; a
+        // `?trace_id=` on this one has nothing to attach to.
         match W2sLeg::open(&state.proxy, route, auth_header, request_id, session).await {
             Ok(leg) => leg,
             Err(status) => {
@@ -997,6 +1032,7 @@ async fn handle_websocket_stream(
     route: &'static RouteInfo,
     header_auth: Option<String>,
     fallback_request_id: String,
+    trace: Option<String>,
 ) {
     let (mut ws_sender, mut ws_receiver) = socket.split();
 
@@ -1084,6 +1120,7 @@ async fn handle_websocket_stream(
                     leg,
                     initial_frame,
                     request_id,
+                    trace,
                 )
                 .await
             }
@@ -1117,8 +1154,9 @@ async fn handle_websocket_stream(
     let reader_state = Arc::clone(&state);
 
     let reader_task = tokio::spawn(async move {
+        let trace = trace.as_deref();
         if let Some(frame) = initial_frame {
-            if forward_ws_json_frame(&body_tx, &reader_error_tx, &reader_state, route, frame)
+            if forward_ws_json_frame(&body_tx, &reader_error_tx, &reader_state, route, frame, trace)
                 .await
                 .is_err()
             {
@@ -1154,6 +1192,7 @@ async fn handle_websocket_stream(
                         &reader_state,
                         route,
                         frame,
+                        trace,
                     )
                     .await
                     .is_err()
@@ -1292,6 +1331,7 @@ enum WsInbound {
 /// frame carrying `error` and the gRPC `code`, and the stream goes on, on its
 /// current leg, to that leg's token's exp. The session id never leaves the
 /// gateway.
+#[allow(clippy::too_many_arguments)]
 async fn carry_rotating_websocket(
     mut ws_sender: futures::stream::SplitSink<WebSocket, Message>,
     mut ws_receiver: futures::stream::SplitStream<WebSocket>,
@@ -1300,14 +1340,16 @@ async fn carry_rotating_websocket(
     leg: W2sLeg,
     initial_frame: Option<WsDataFrame>,
     request_id: String,
+    trace: Option<String>,
 ) {
     let (inbound_tx, mut inbound_rx) = mpsc::channel::<WsInbound>(16);
     let (reader_error_tx, mut reader_error_rx) = mpsc::channel::<String>(1);
     let reader_state = Arc::clone(&state);
 
     let reader_task = tokio::spawn(async move {
+        let trace = trace.as_deref();
         if let Some(frame) = initial_frame {
-            match ws_frame_to_proto(&reader_state, route, frame).await {
+            match ws_frame_to_proto(&reader_state, route, frame, trace).await {
                 Ok(proto_bytes) => {
                     if inbound_tx.send(WsInbound::Message(proto_bytes)).await.is_err() {
                         return;
@@ -1340,7 +1382,7 @@ async fn carry_rotating_websocket(
                         WsInbound::Fin
                     } else {
                         let proto_bytes = match parse_ws_data_frame(route, text.as_str()) {
-                            Ok(frame) => ws_frame_to_proto(&reader_state, route, frame).await,
+                            Ok(frame) => ws_frame_to_proto(&reader_state, route, frame, trace).await,
                             Err(e) => Err(e),
                         };
                         match proto_bytes {
@@ -1565,8 +1607,9 @@ async fn forward_ws_json_frame(
     state: &RestState,
     route: &RouteInfo,
     frame: WsDataFrame,
+    trace: Option<&str>,
 ) -> Result<(), ()> {
-    let proto_bytes = match ws_frame_to_proto(state, route, frame).await {
+    let proto_bytes = match ws_frame_to_proto(state, route, frame, trace).await {
         Ok(bytes) => bytes,
         Err(e) => {
             let _ = send_ws_reader_error(error_tx, e).await;
@@ -1583,12 +1626,16 @@ async fn ws_frame_to_proto(
     state: &RestState,
     route: &RouteInfo,
     frame: WsDataFrame,
+    trace: Option<&str>,
 ) -> Result<Vec<u8>, String> {
     let proto_bytes = gateway_model::s2sm::proxy_dispatch::request_json_to_proto(
         route.grpc_path,
         &frame.json_bytes,
     )
     .map_err(|e| format!("invalid WebSocket request body: {e}"))?;
+    // Every message of the stream is on the trace its upgrade's `?trace_id=` named.
+    let proto_bytes = trace_param::attach(proto_bytes, trace)
+        .map_err(|status| status.message().to_string())?;
 
     gateway_model::s2sm::proxy_dispatch::validate_request(route.grpc_path, &proto_bytes)
         .map_err(|status| status.to_string())?;
@@ -1816,6 +1863,7 @@ async fn handle_mint(
     body: &[u8],
     auth_header: Option<&str>,
     request_id: &str,
+    trace: Option<&str>,
 ) -> axum::response::Response {
     match route.grpc_path {
         "/gateway.Mint/GetOpenIdConfig" => {
@@ -1834,7 +1882,7 @@ async fn handle_mint(
         }
         path if is_mint_token_grpc_path(path) => {
             tracing::info!(request_id = %request_id, "routing MintToken to kernel mint");
-            let req = match gateway_model::types::sys::tokenrequest::token_mint_request_from_json(
+            let mut req = match gateway_model::types::sys::tokenrequest::token_mint_request_from_json(
                 body,
             ) {
                 Ok(r) => r,
@@ -1846,6 +1894,9 @@ async fn handle_mint(
                         .into_response()
                 }
             };
+            if let Err(status) = trace_param::attach_field(&mut req.trace_id, trace) {
+                return grpc_json_error_response(status.code() as i32, status.message());
+            }
             let grpc_req = rest_dispatch::with_metadata(req, auth_header, request_id);
             // TokenMint is proxied to kernel.Mint (the sole token authority).
             match state.minter.mint_token(grpc_req).await
@@ -1859,7 +1910,7 @@ async fn handle_mint(
             }
         }
         path if is_mint_x509_grpc_path(path) => {
-            let req =
+            let mut req =
                 match gateway_model::types::sys::tokenrequest::x509_mint_request_from_json(body)
                 {
                     Ok(r) => r,
@@ -1871,6 +1922,9 @@ async fn handle_mint(
                             .into_response()
                     }
                 };
+            if let Err(status) = trace_param::attach_field(&mut req.trace_id, trace) {
+                return grpc_json_error_response(status.code() as i32, status.message());
+            }
             let grpc_req = rest_dispatch::with_metadata(req, auth_header, request_id);
             // X509Mint is proxied to kernel.Mint (the sole cert signing authority).
             match state.minter.mint_x509_cert(grpc_req).await

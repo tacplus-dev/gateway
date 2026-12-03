@@ -295,6 +295,26 @@ impl GatewayAuth {
         }
     }
 
+    /// The trace a `?trace_id=` trace token attaches its request to (#101):
+    /// the trace id in its `trace_id` claim, when it is signed by a key of the
+    /// kernel JWKS, unexpired and audienced at `trace`. `None` for any other
+    /// value: a token that does not verify is dropped silently, and neither it
+    /// nor why is logged. Possession is all attaching takes, so the token's
+    /// scope and requester are not read here (watching is eventbus's check).
+    pub fn trace_of(&self, token: &str) -> Option<String> {
+        let tw = Token::parse(token).ok()?;
+        let jwk = self.jwk_cache.get(tw.kid()?)?;
+        tw.verify(&jwk).ok()?;
+        ensure_not_expired(&tw).ok()?;
+        if tw.audience()? != crate::trace_param::AUDIENCE {
+            return None;
+        }
+        let trace = tw
+            .custom_field(crate::trace_param::TRACE_ID_CLAIM)?
+            .as_str()?;
+        crate::trace_param::is_trace_id(trace).then(|| trace.to_string())
+    }
+
     /// Check whether a bearer token has expired.
     #[allow(dead_code)]
     pub fn check_token_expiry(
@@ -965,6 +985,61 @@ pub(crate) mod tests {
                 .expect("NoAuth admits")
                 .is_none(),
             "NoAuth verifies no token, so it names no subject"
+        );
+    }
+
+    /// A trace token as the kernel issues one (#101): `aud`, the trace id,
+    /// `exp`, signed by `key`.
+    pub(crate) fn trace_token(
+        key: &keys::ImmutableKey,
+        audience: &str,
+        trace_id: &str,
+        expires_in: i64,
+    ) -> String {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_secs() as i64;
+        let mut token = Token::new();
+        token.set_kid(key.id()).expect("kid");
+        token.set_alg(key.alg()).expect("alg");
+        token.set_audience(audience).expect("aud");
+        token.set_subject("alice@example.com").expect("sub");
+        token
+            .set_custom_field("trace_id", serde_json::json!(trace_id))
+            .expect("trace_id");
+        token.set_issued_at(now).expect("iat");
+        token.set_expiration(now + expires_in).expect("exp");
+        token.sign(key).expect("sign");
+        token.base64().expect("base64").to_string()
+    }
+
+    /// Only a kernel-signed, unexpired token audienced at `trace` with a
+    /// well-formed trace id attaches; anything else is dropped (`None`).
+    #[test]
+    fn a_trace_token_attaches_only_when_it_verifies() {
+        const TRACE: &str = "Q2xhdWRlVHJhY2VJZDEyMw";
+        let key = keys::generate_ec_p256_key().expect("signing key");
+        let auth = GatewayAuth::new(Arc::new(JwkCache::seeded(vec![jwk_for(&key)])), false);
+
+        assert_eq!(auth.trace_of(&trace_token(&key, "trace", TRACE, 3600)).as_deref(), Some(TRACE));
+
+        let stranger = keys::generate_ec_p256_key().expect("another key");
+        for (why, token) in [
+            ("another key", trace_token(&stranger, "trace", TRACE, 3600)),
+            ("expired", trace_token(&key, "trace", TRACE, -10)),
+            ("an access token's audience", trace_token(&key, "echo", TRACE, 3600)),
+            ("a trace id of another shape", trace_token(&key, "trace", "4bf92f3577b34da6a3ce929d0e0e4736", 3600)),
+            ("not a token", "a.b.c".to_string()),
+        ] {
+            assert_eq!(auth.trace_of(&token), None, "{why} must be dropped");
+        }
+
+        let header = any_user_header(&key, "echo");
+        assert_eq!(
+            auth.trace_of(header.trim_start_matches("Bearer ")),
+            None,
+            "an access token is not a trace token"
         );
     }
 
