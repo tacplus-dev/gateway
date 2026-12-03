@@ -1,0 +1,17 @@
+the local build of gateway e07f3f8, the gates full on base c3a0f03, in the build image it pins, on this looper VM: its full log is /var/lib/looper-cache/work/gateway/runs/20261203T002300Z-issue-101/builds/20261203T012818Z-52215784.log
+it is waiting for a build slot: all 2 of this looper VM's (LOOPER_VM_BUILDS) are taken: fleet-seatrials#86 7dff466, looper#373 3b1a417
+[2026-12-03T01:38:19Z] waiting for the local build's verdict: running since 10m
+[2026-12-03T01:48:19Z] waiting for the local build's verdict: running since 20m
+[2026-12-03T01:58:19Z] waiting for the local build's verdict: running since 30m
+[2026-12-03T02:08:19Z] waiting for the local build's verdict: running since 40m
+[2026-12-03T02:18:19Z] waiting for the local build's verdict: running since 50m
+[2026-12-03T02:28:19Z] waiting for the local build's verdict: running since 1h
+[2026-12-03T02:38:19Z] waiting for the local build's verdict: running since 1h10m
+[2026-12-03T02:48:19Z] waiting for the local build's verdict: running since 1h20m
+[2026-12-03T02:58:19Z] waiting for the local build's verdict: running since 1h30m
+[2026-12-03T03:08:19Z] waiting for the local build's verdict: running since 1h40m
+[2026-12-03T03:18:19Z] waiting for the local build's verdict: running since 1h50m
+[2026-12-03T03:28:19Z] waiting for the local build's verdict: running since 2h
+[2026-12-03T03:38:19Z] waiting for the local build's verdict: running since 2h10m
+[2026-12-03T03:48:19Z] waiting for the local build's verdict: running since 2h20m
+[2026-12-03T03:58:19Z] waiting for the local build's verdict: running since 2h30m
