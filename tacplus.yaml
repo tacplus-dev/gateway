@@ -21,3 +21,7 @@ header: |
 # The gateway proxies and validates every service in the fleet (its ROUTES
 # table covers each one), so it really uses the whole fleet's servers.
 grpc-servers: all
+# So a fleet builds it against its merged protos and never runs a release
+# image: it dispatches to every service's surface (grpc-servers: all), and
+# `tacplus fleet gateway` builds its image (tacplus-dev/tacplus#1038).
+fleet-built: true
