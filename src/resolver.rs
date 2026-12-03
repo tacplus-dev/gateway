@@ -8,6 +8,33 @@ use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
 
 use crate::health::HealthWatcher;
 
+/// The backend channel's HTTP/2 keep-alive: the platform's, as tacplus'
+/// `keepaliveconst` sets it for every generated client (`TimeSecs`,
+/// `TimeoutSecs`). The generated chassis inlines those values rather than
+/// exporting them, so they are restated here, and pinned by the tests below.
+/// A ping closer together than a generated Go server's
+/// `keepalive_min_time_seconds` (default 30 s) is a grpc-go ping strike: past
+/// two, the server sends GOAWAY `too_many_pings` and closes the connection,
+/// with any call on it that has written nothing since (#99).
+pub(crate) const KEEPALIVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+/// How long the channel waits for a ping's ack before it counts the connection
+/// dead: `keepaliveconst.TimeoutSecs`.
+pub(crate) const KEEPALIVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// An error with each of its sources, outermost first: `transport error`
+/// alone does not say whether a backend sent GOAWAY, failed TLS or refused the
+/// connect; its source chain does (#99).
+pub(crate) fn error_chain(e: &(dyn std::error::Error + 'static)) -> String {
+    let mut chain = e.to_string();
+    let mut source = e.source();
+    while let Some(cause) = source {
+        chain.push_str(": ");
+        chain.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    chain
+}
+
 /// Round-robin resolver that uses HealthWatcher to provide tonic Channels
 /// to healthy service instances. Connects via TLS using the cluster CA.
 ///
@@ -137,7 +164,7 @@ impl Resolver {
                 match Self::connect_eager(&uri, verifier).await {
                     Ok(ch) => return ch,
                     Err(e) => {
-                        tracing::warn!(service = %route_key, endpoint = %ep, error = %e, "eager connect failed after TCP probe");
+                        tracing::warn!(service = %route_key, endpoint = %ep, error = %error_chain(&*e), "eager connect failed after TCP probe");
                     }
                 }
             }
@@ -188,7 +215,7 @@ impl Resolver {
         .await
         {
             Ok(Ok(ch)) => Ok(ch),
-            Ok(Err(e)) => Err(e.to_string()),
+            Ok(Err(e)) => Err(error_chain(&*e)),
             Err(_) => Err("connect timed out".to_string()),
         }
     }
@@ -228,7 +255,7 @@ impl Resolver {
             }
             Err(e) => {
                 // Fall back to lazy if eager fails (e.g., during startup race).
-                tracing::warn!(service = %label, endpoint = %uri, error = %e, "eager connect failed, falling back to lazy");
+                tracing::warn!(service = %label, endpoint = %uri, error = %error_chain(&*e), "eager connect failed, falling back to lazy");
                 Endpoint::from_shared(uri)
                     .expect("valid endpoint URI")
                     .tls_config_with_verifier(ClientTlsConfig::new(), verifier)
@@ -259,9 +286,9 @@ impl Resolver {
             endpoint.tls_config_with_verifier(ClientTlsConfig::new(), verifier)?
         };
         let endpoint = endpoint
-            .http2_keep_alive_interval(std::time::Duration::from_secs(10))
+            .http2_keep_alive_interval(KEEPALIVE_INTERVAL)
             .keep_alive_while_idle(true)
-            .keep_alive_timeout(std::time::Duration::from_secs(60));
+            .keep_alive_timeout(KEEPALIVE_TIMEOUT);
         let channel = endpoint.connect().await?;
         Ok(channel)
     }
@@ -282,6 +309,66 @@ impl Resolver {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    /// tacplus' `keepaliveconst`, which every generated client pings by.
+    const PLATFORM_TIME_SECS: u64 = 30;
+    const PLATFORM_TIMEOUT_SECS: u64 = 10;
+    /// A generated Go server's `keepalive_min_time_seconds` default
+    /// (`sys/grpcconfig.proto` field 15), the `MinTime` it enforces.
+    const GO_SERVER_MIN_TIME_SECS: u64 = 30;
+
+    #[test]
+    fn the_backend_channel_pings_at_the_platforms_interval() {
+        assert_eq!(super::KEEPALIVE_INTERVAL, Duration::from_secs(PLATFORM_TIME_SECS));
+        assert_eq!(super::KEEPALIVE_TIMEOUT, Duration::from_secs(PLATFORM_TIMEOUT_SECS));
+    }
+
+    /// keepaliveconst's invariant, for the one hand-written client: a ping
+    /// closer together than the server's `MinTime` is a strike, and strikes end
+    /// in GOAWAY `too_many_pings` (#99).
+    #[test]
+    fn the_backend_channel_pings_no_faster_than_a_go_server_permits() {
+        assert!(
+            super::KEEPALIVE_INTERVAL >= Duration::from_secs(GO_SERVER_MIN_TIME_SECS),
+            "a {:?} keep-alive draws a ping strike from a Go server enforcing {GO_SERVER_MIN_TIME_SECS}s",
+            super::KEEPALIVE_INTERVAL,
+        );
+    }
+
+    #[derive(Debug)]
+    struct Cause(&'static str, Option<Box<Cause>>);
+
+    impl std::fmt::Display for Cause {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(self.0)
+        }
+    }
+
+    impl std::error::Error for Cause {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            self.1.as_deref().map(|c| c as _)
+        }
+    }
+
+    /// `transport error` alone hid a GOAWAY for three deploys (#99): the
+    /// logged error names each of its sources.
+    #[test]
+    fn an_error_is_logged_with_its_source_chain() {
+        let e = Cause(
+            "transport error",
+            Some(Box::new(Cause(
+                "connection error",
+                Some(Box::new(Cause("GOAWAY ENHANCE_YOUR_CALM too_many_pings", None))),
+            ))),
+        );
+        assert_eq!(
+            super::error_chain(&e),
+            "transport error: connection error: GOAWAY ENHANCE_YOUR_CALM too_many_pings"
+        );
+        assert_eq!(super::error_chain(&Cause("refused", None)), "refused");
+    }
+
     /// The property `tls_verifier()` relies on, asserted against the generated
     /// parser rather than assumed: a tenant-owned backend's certificate names
     /// `spiffe://<td>/tenants/<tenant>/services/<svc>`, and that ID must

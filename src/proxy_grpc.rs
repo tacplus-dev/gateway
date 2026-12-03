@@ -794,7 +794,7 @@ async fn handle_inner(
             Response::from_parts(parts, Body::new(body))
         }
         Err(e) => {
-            tracing::error!(error = %e, service = service_id, path = %path, "gRPC proxy error");
+            tracing::error!(error = %crate::resolver::error_chain(&e), service = service_id, path = %path, "gRPC proxy error");
             if !active_trace_id.is_empty() {
                 let round = (proxy.trace_round)();
                 (proxy.trace_publisher)(TraceEvent {
