@@ -1,0 +1,7 @@
+the local build of gateway 1602934, the gates full on base c3a0f03, in the build image it pins, on this looper VM: its full log is /var/lib/looper-cache/work/gateway/runs/20261203T030338Z-issue-99/builds/20261203T030422Z-706512206.log
+it is waiting for a build slot: all 2 of this looper VM's (LOOPER_VM_BUILDS) are taken: stratum#29 7bd9d64, eventbus#56 247f897
+[2026-12-03T03:14:23Z] waiting for the local build's verdict: running since 10m
+[2026-12-03T03:24:23Z] waiting for the local build's verdict: running since 20m
+[2026-12-03T03:34:23Z] waiting for the local build's verdict: running since 30m
+[2026-12-03T03:44:23Z] waiting for the local build's verdict: running since 40m
+[2026-12-03T03:54:23Z] waiting for the local build's verdict: running since 50m
