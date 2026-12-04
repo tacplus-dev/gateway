@@ -18,7 +18,8 @@ use crate::health::HealthWatcher;
 /// with any call on it that has written nothing since (#99).
 pub(crate) const KEEPALIVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 /// How long the channel waits for a ping's ack before it counts the connection
-/// dead: `keepaliveconst.TimeoutSecs`.
+/// dead: `keepaliveconst.TimeoutSecs`. A silent dead peer may take about 40 s
+/// to detect (up to 30 s until the next ping, then 10 s for its ack).
 pub(crate) const KEEPALIVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// An error with each of its sources, outermost first: `transport error`
