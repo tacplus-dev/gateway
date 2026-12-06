@@ -296,23 +296,28 @@ impl GatewayAuth {
     }
 
     /// The trace a `?trace_id=` trace token attaches its request to (#101):
-    /// the trace id in its `trace_id` claim, when it is signed by a key of the
-    /// kernel JWKS, unexpired and audienced at `trace`. `None` for any other
-    /// value: a token that does not verify is dropped silently, and neither it
-    /// nor why is logged. Possession is all attaching takes, so the token's
-    /// scope and requester are not read here (watching is eventbus's check).
+    /// the trace id inside it, when the generated chassis's
+    /// `verify_trace_token` (tacplus#265: a key of the kernel JWKS, EdDSA or
+    /// ES256, `aud` = `trace`, exactly its six claims, at most an hour,
+    /// unexpired) accepts it. `None` for any other value: a token that does
+    /// not verify is dropped silently, and neither it nor why is logged.
+    /// Possession is all attaching takes, so the token's scope and requester
+    /// are not read here (watching is eventbus's check, with a trace role).
     pub fn trace_of(&self, token: &str) -> Option<String> {
-        let tw = Token::parse(token).ok()?;
-        let jwk = self.jwk_cache.get(tw.kid()?)?;
-        tw.verify(&jwk).ok()?;
-        ensure_not_expired(&tw).ok()?;
-        if tw.audience()? != crate::trace_param::AUDIENCE {
-            return None;
-        }
-        let trace = tw
-            .custom_field(crate::trace_param::TRACE_ID_CLAIM)?
-            .as_str()?;
-        crate::trace_param::is_trace_id(trace).then(|| trace.to_string())
+        // The verifier borrows the kid's key; the cache hands out an Arc, held here.
+        let held = std::sync::OnceLock::new();
+        let key_for = |kid: &str| {
+            let jwk = self.jwk_cache.get(kid)?;
+            let jwk: &gateway_jwk::jwk::ImmutableJwk = held.get_or_init(|| jwk);
+            (jwk.kid() == kid).then_some(jwk)
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        gateway_token::verify_trace_token(token, key_for, now)
+            .ok()
+            .map(|claims| claims.id)
     }
 
     /// Check whether a bearer token has expired.
@@ -655,8 +660,25 @@ pub(crate) mod tests {
 
     /// Publish a throwaway signing key as the JWK the cache verifies against.
     pub(crate) fn jwk_for(key: &keys::ImmutableKey) -> ImmutableJwk {
+        if let keys::PublicKey::Ed25519(ed) = key.public_key() {
+            // The kernel's trace tokens are EdDSA (kernel#113).
+            return ImmutableJwk::new(Jwk {
+                kty: "OKP".to_string(),
+                alg: Some(key.alg().to_string()),
+                kid: key.id().to_string(),
+                key_use: Some("sig".to_string()),
+                n: None,
+                e: None,
+                crv: Some("Ed25519".to_string()),
+                x: Some(base64_utils::encode_base64_url(ed.as_bytes())),
+                y: None,
+                exp: None,
+                created: None,
+            })
+            .expect("jwk");
+        }
         let keys::PublicKey::EcP256(ec) = key.public_key() else {
-            panic!("these tests sign with P-256");
+            panic!("these tests sign with P-256 or Ed25519");
         };
         ImmutableJwk::new(Jwk {
             kty: "EC".to_string(),
@@ -988,54 +1010,83 @@ pub(crate) mod tests {
         );
     }
 
-    /// A trace token as the kernel issues one (#101): `aud`, the trace id,
-    /// `exp`, signed by `key`.
-    pub(crate) fn trace_token(
-        key: &keys::ImmutableKey,
-        audience: &str,
-        trace_id: &str,
-        expires_in: i64,
-    ) -> String {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("clock")
-            .as_secs() as i64;
-        let mut token = Token::new();
-        token.set_kid(key.id()).expect("kid");
-        token.set_alg(key.alg()).expect("alg");
-        token.set_audience(audience).expect("aud");
-        token.set_subject("alice@example.com").expect("sub");
-        token
-            .set_custom_field("trace_id", serde_json::json!(trace_id))
-            .expect("trace_id");
-        token.set_issued_at(now).expect("iat");
-        token.set_expiration(now + expires_in).expect("exp");
-        token.sign(key).expect("sign");
-        token.base64().expect("base64").to_string()
+    /// A trace token as the kernel issues one (kernel#113, tacplus#265): a
+    /// header of exactly `alg` and `kid`, `claims` as its payload, signed by `key`.
+    pub(crate) fn signed_trace_token(key: &keys::ImmutableKey, claims: &serde_json::Value) -> String {
+        let header = serde_json::json!({"alg": key.alg(), "kid": key.id()});
+        let input = format!(
+            "{}.{}",
+            base64_utils::encode_base64_url(&serde_json::to_vec(&header).expect("header")),
+            base64_utils::encode_base64_url(&serde_json::to_vec(claims).expect("claims")),
+        );
+        let signature = key.sign(input.as_bytes()).expect("sign");
+        format!("{input}.{}", base64_utils::encode_base64_url(&signature))
     }
 
-    /// Only a kernel-signed, unexpired token audienced at `trace` with a
-    /// well-formed trace id attaches; anything else is dropped (`None`).
+    /// A trace token's six claims for `trace_id` (a tenant scope, a person
+    /// requester), issued `age` seconds ago and lasting the hour the kernel gives.
+    pub(crate) fn trace_claims(trace_id: &str, age: i64) -> serde_json::Value {
+        let iat = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_secs() as i64
+            - age;
+        serde_json::json!({
+            "aud": "trace",
+            "trace_id": trace_id,
+            "scope": "acme0001",
+            "requester": "/tenants/acme0001/users/alice",
+            "iat": iat,
+            "exp": iat + 3600,
+        })
+    }
+
+    /// A fresh trace token for `trace_id`, signed by `key`.
+    pub(crate) fn trace_token(key: &keys::ImmutableKey, trace_id: &str) -> String {
+        signed_trace_token(key, &trace_claims(trace_id, 0))
+    }
+
+    /// An expired one: issued two hours ago.
+    pub(crate) fn expired_trace_token(key: &keys::ImmutableKey, trace_id: &str) -> String {
+        signed_trace_token(key, &trace_claims(trace_id, 7200))
+    }
+
+    /// Only a kernel-signed (EdDSA, as the kernel signs, or ES256), unexpired
+    /// trace token with exactly its claims attaches; anything else is dropped
+    /// (`None`), an access token included.
     #[test]
     fn a_trace_token_attaches_only_when_it_verifies() {
-        const TRACE: &str = "Q2xhdWRlVHJhY2VJZDEyMw";
-        let key = keys::generate_ec_p256_key().expect("signing key");
-        let auth = GatewayAuth::new(Arc::new(JwkCache::seeded(vec![jwk_for(&key)])), false);
+        const TRACE: &str = "Jp7xiQADgGIzqqKs6SJV9g";
+        let kernel = keys::generate_ed25519_key().expect("kernel's EdDSA key");
+        let es256 = keys::generate_ec_p256_key().expect("an ES256 key");
+        let auth = GatewayAuth::new(
+            Arc::new(JwkCache::seeded(vec![jwk_for(&kernel), jwk_for(&es256)])),
+            false,
+        );
 
-        assert_eq!(auth.trace_of(&trace_token(&key, "trace", TRACE, 3600)).as_deref(), Some(TRACE));
+        assert_eq!(auth.trace_of(&trace_token(&kernel, TRACE)).as_deref(), Some(TRACE));
+        assert_eq!(auth.trace_of(&trace_token(&es256, TRACE)).as_deref(), Some(TRACE));
 
-        let stranger = keys::generate_ec_p256_key().expect("another key");
+        let with = |claim: &str, value: serde_json::Value| {
+            let mut claims = trace_claims(TRACE, 0);
+            claims[claim] = value;
+            signed_trace_token(&kernel, &claims)
+        };
+        let mut extra = trace_claims(TRACE, 0);
+        extra["iss"] = serde_json::json!("kernel");
+        let stranger = keys::generate_ed25519_key().expect("another key");
         for (why, token) in [
-            ("another key", trace_token(&stranger, "trace", TRACE, 3600)),
-            ("expired", trace_token(&key, "trace", TRACE, -10)),
-            ("an access token's audience", trace_token(&key, "echo", TRACE, 3600)),
-            ("a trace id of another shape", trace_token(&key, "trace", "4bf92f3577b34da6a3ce929d0e0e4736", 3600)),
+            ("another key", trace_token(&stranger, TRACE)),
+            ("expired", expired_trace_token(&kernel, TRACE)),
+            ("an access token's audience", with("aud", serde_json::json!("echo"))),
+            ("a trace id of another shape", with("trace_id", serde_json::json!("4bf92f3577b34da6a3ce929d0e0e4736"))),
+            ("a claim more", signed_trace_token(&kernel, &extra)),
             ("not a token", "a.b.c".to_string()),
         ] {
             assert_eq!(auth.trace_of(&token), None, "{why} must be dropped");
         }
 
-        let header = any_user_header(&key, "echo");
+        let header = any_user_header(&es256, "echo");
         assert_eq!(
             auth.trace_of(header.trim_start_matches("Bearer ")),
             None,

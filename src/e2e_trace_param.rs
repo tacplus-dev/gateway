@@ -37,7 +37,7 @@ use gateway_servicemanager::SpiffeServerCertVerifier;
 use gateway_x509::x509::{ImmutableCertChain, X509KeyUsage};
 use oauth_pb::auth_server::{Auth, AuthServer};
 
-use crate::auth::tests::{jwk_for, trace_token};
+use crate::auth::tests::{expired_trace_token, jwk_for, trace_token};
 use crate::auth::GatewayAuth;
 use crate::health::{HealthWatcher, ServiceEndpoint};
 use crate::proxy_grpc::ProxyState;
@@ -45,9 +45,9 @@ use crate::proxy_grpc::ProxyState;
 const TRUST_DOMAIN: &str = "trace-param-e2e.test";
 const AUTHORIZE: &str = "/oauth.Auth/Authorize";
 /// The trace a token names: 22 base64url characters.
-const TRACE: &str = "Q2xhdWRlVHJhY2VJZDEyMw";
+const TRACE: &str = "Jp7xiQADgGIzqqKs6SJV9g";
 /// Another trace.
-const OTHER: &str = "abcdefghijklmnopqrs-_9";
+const OTHER: &str = "nO0bQFINYxpW6itbcBpIaw";
 
 // ── the backend ─────────────────────────────────────────────────────────────
 
@@ -76,7 +76,10 @@ impl Auth for AuthStandIn {
         request: tonic::Request<oauth_pb::AuthorizeRequest>,
     ) -> Result<tonic::Response<oauth_pb::AuthorizeResponse>, tonic::Status> {
         self.authorize.lock().unwrap().push(request.into_inner().trace_id);
-        Ok(tonic::Response::new(oauth_pb::AuthorizeResponse::default()))
+        Ok(tonic::Response::new(oauth_pb::AuthorizeResponse {
+            redirect_url: "https://idp.trace-param-e2e.test/authorize".to_string(),
+            ..Default::default()
+        }))
     }
 
     async fn classify_sign_in_email(
@@ -208,6 +211,15 @@ fn authorize_path() -> &'static str {
         .http_path
 }
 
+/// An Authorize request's JSON, naming `trace` in its own `traceId` when given.
+fn request(trace: Option<&str>) -> serde_json::Value {
+    let mut body = serde_json::json!({"callbackUrl": "https://app.trace-param-e2e.test/"});
+    if let Some(trace) = trace {
+        body["traceId"] = serde_json::json!(trace);
+    }
+    body
+}
+
 /// POSTs `body` to Authorize, with `query` (`trace_id=...`) when there is one.
 async fn authorize(
     router: &axum::Router,
@@ -247,11 +259,11 @@ async fn text(response: axum::response::Response) -> String {
 /// event.
 #[tokio::test]
 async fn a_verified_trace_token_traces_its_request_and_nobody_elses() {
-    let kernel = keys::generate_ec_p256_key().expect("kernel key");
+    let kernel = keys::generate_ed25519_key().expect("kernel key");
     let gw = gateway(&kernel).await;
-    let token = trace_token(&kernel, "trace", TRACE, 3600);
+    let token = trace_token(&kernel, TRACE);
 
-    let response = authorize(&gw.router, Some(&format!("trace_id={token}")), serde_json::json!({})).await;
+    let response = authorize(&gw.router, Some(&format!("trace_id={token}")), request(None)).await;
     let status = response.status();
     let body = text(response).await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -266,10 +278,10 @@ async fn a_verified_trace_token_traces_its_request_and_nobody_elses() {
     let stranger = keys::generate_ec_p256_key().expect("another key");
     for query in [
         None,
-        Some(format!("trace_id={}", trace_token(&stranger, "trace", TRACE, 3600))),
-        Some(format!("trace_id={}", trace_token(&kernel, "trace", TRACE, -10))),
+        Some(format!("trace_id={}", trace_token(&stranger, TRACE))),
+        Some(format!("trace_id={}", expired_trace_token(&kernel, TRACE))),
     ] {
-        let response = authorize(&gw.router, query.as_deref(), serde_json::json!({})).await;
+        let response = authorize(&gw.router, query.as_deref(), request(None)).await;
         assert_eq!(response.status(), StatusCode::OK, "{query:?}: dropped silently, not refused");
     }
     assert_eq!(
@@ -284,12 +296,12 @@ async fn a_verified_trace_token_traces_its_request_and_nobody_elses() {
 /// refused before anything is forwarded; the same trace goes on.
 #[tokio::test]
 async fn a_body_naming_another_trace_is_refused() {
-    let kernel = keys::generate_ec_p256_key().expect("kernel key");
+    let kernel = keys::generate_ed25519_key().expect("kernel key");
     let gw = gateway(&kernel).await;
-    let token = trace_token(&kernel, "trace", TRACE, 3600);
+    let token = trace_token(&kernel, TRACE);
     let query = format!("trace_id={token}");
 
-    let response = authorize(&gw.router, Some(&query), serde_json::json!({"traceId": OTHER})).await;
+    let response = authorize(&gw.router, Some(&query), request(Some(OTHER))).await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     assert_eq!(
         response.headers().get("grpc-status").and_then(|v| v.to_str().ok()),
@@ -303,7 +315,7 @@ async fn a_body_naming_another_trace_is_refused() {
     }
     assert!(gw.oauth.authorize.lock().unwrap().is_empty(), "nothing is forwarded");
 
-    let response = authorize(&gw.router, Some(&query), serde_json::json!({"traceId": TRACE})).await;
+    let response = authorize(&gw.router, Some(&query), request(Some(TRACE))).await;
     assert_eq!(response.status(), StatusCode::OK, "the same trace twice is one trace");
     assert_eq!(*gw.oauth.authorize.lock().unwrap(), vec![TRACE.to_string()]);
 }
@@ -312,12 +324,12 @@ async fn a_body_naming_another_trace_is_refused() {
 /// repeating it.
 #[tokio::test]
 async fn a_malformed_trace_id_is_refused_without_repeating_it() {
-    let kernel = keys::generate_ec_p256_key().expect("kernel key");
+    let kernel = keys::generate_ed25519_key().expect("kernel key");
     let gw = gateway(&kernel).await;
 
     for value in [TRACE, "not-a-token", "a.b.c%20d"] {
         let response =
-            authorize(&gw.router, Some(&format!("trace_id={value}")), serde_json::json!({})).await;
+            authorize(&gw.router, Some(&format!("trace_id={value}")), request(None)).await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{value}");
         assert_eq!(
             response.headers().get("grpc-status").and_then(|v| v.to_str().ok()),
@@ -390,17 +402,23 @@ async fn the_parameter_never_reaches_the_log() {
     // The test's runtime is current-thread: the gateway and the backend it
     // calls log on this thread, into this subscriber.
     let _guard = tracing::subscriber::set_default(subscriber);
+    // Other tests run beside this one on threads without a subscriber. With a
+    // single dispatcher registered, tracing-core decides a callsite one of them
+    // hits first by that thread's subscriber alone (none: never enabled), for
+    // this thread too. A second registered dispatcher makes it ask every one.
+    let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    tracing::callsite::rebuild_interest_cache();
 
-    let kernel = keys::generate_ec_p256_key().expect("kernel key");
+    let kernel = keys::generate_ed25519_key().expect("kernel key");
     let gw = gateway(&kernel).await;
-    let token = trace_token(&kernel, "trace", TRACE, 3600);
-    let stranger = trace_token(&keys::generate_ec_p256_key().expect("key"), "trace", OTHER, 3600);
+    let token = trace_token(&kernel, TRACE);
+    let stranger = trace_token(&keys::generate_ec_p256_key().expect("key"), OTHER);
 
     for (query, body) in [
-        (format!("trace_id={token}"), serde_json::json!({})),
-        (format!("trace_id={token}"), serde_json::json!({"traceId": OTHER})),
-        (format!("trace_id={stranger}"), serde_json::json!({})),
-        (format!("trace_id={TRACE}"), serde_json::json!({})),
+        (format!("trace_id={token}"), request(None)),
+        (format!("trace_id={token}"), request(Some(OTHER))),
+        (format!("trace_id={stranger}"), request(None)),
+        (format!("trace_id={TRACE}"), request(None)),
     ] {
         authorize(&gw.router, Some(&query), body).await;
     }

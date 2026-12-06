@@ -2,10 +2,12 @@
 //!
 //! A REST or W2S request over HTTP may name a trace in the reserved query
 //! parameter `trace_id`. The value is a **trace token**, a kernel-signed
-//! capability (`aud` = `trace`, the trace id in its `trace_id` claim, `exp`
-//! at most an hour out), never the bare id: possession of the token is what
-//! attaches a request to the trace. The gateway verifies it against the
-//! kernel JWKS (`GatewayAuth::trace_of`) and sets the trace id inside it into
+//! capability (kernel#113: `aud` = `trace`, the trace id in its `trace_id`
+//! claim, its scope and requester, `exp` at most an hour after `iat`), never
+//! the bare id: possession of the token is what attaches a request to the
+//! trace. The gateway verifies it against the kernel JWKS with the generated
+//! chassis's `verify_trace_token` (`GatewayAuth::trace_of`) and sets the trace
+//! id inside it into
 //! the request's field 200 before routing; field 200 carries only the id on
 //! every hop from there.
 //!
@@ -34,16 +36,9 @@ use crate::proxy_grpc::TraceProbe;
 /// The reserved query parameter (tacplus fails generation for an rpc of its
 /// own that binds the name).
 pub const PARAM: &str = "trace_id";
-/// A trace token's audience.
-pub const AUDIENCE: &str = "trace";
-/// The claim holding a trace token's trace id.
-pub const TRACE_ID_CLAIM: &str = "trace_id";
-
-/// A trace token is a few hundred bytes (the kernel's test holds it there);
-/// anything much longer is not one.
-const MAX_TOKEN_BYTES: usize = 1024;
-/// A trace id: 128 bits as base64url, unpadded.
-const TRACE_ID_LEN: usize = 22;
+/// A trace token is a few hundred bytes; the generated verifier's cap
+/// (tacplus#265) is the shape filter's too.
+const MAX_TOKEN_BYTES: usize = gateway_token::trace_token::TRACE_TOKEN_MAX_BYTES;
 
 /// What a request's `?trace_id=` held, once the edge took it off the URI.
 /// Absent from a request that had none.
@@ -128,13 +123,6 @@ fn is_token_shaped(value: &str) -> bool {
             .all(|segment| !segment.is_empty() && segment.bytes().all(is_base64url))
 }
 
-/// A trace id's shape: 22 base64url characters. The entropy rule is the
-/// issuer's and the generated validation's (tacplus `docs/USER.md`,
-/// Distributed Tracing); a kernel-signed id has passed it.
-pub fn is_trace_id(value: &str) -> bool {
-    value.len() == TRACE_ID_LEN && value.bytes().all(is_base64url)
-}
-
 fn is_base64url(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
 }
@@ -186,7 +174,7 @@ mod tests {
     use super::*;
 
     const TOKEN: &str = "aGVhZGVy.cGF5bG9hZA.c2lnbmF0dXJl";
-    const TRACE: &str = "Q2xhdWRlVHJhY2VJZDEyMw";
+    const TRACE: &str = "Jp7xiQADgGIzqqKs6SJV9g";
 
     fn split(uri: &str) -> Option<(String, TraceParam)> {
         split_uri(&uri.parse().expect("uri")).map(|(uri, param)| (uri.to_string(), param))
@@ -229,16 +217,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_trace_id_is_22_base64url_characters() {
-        assert!(is_trace_id(TRACE));
-        assert!(is_trace_id("abcdefghijklmnopqrs-_9"));
-        assert!(!is_trace_id(""));
-        assert!(!is_trace_id("4bf92f3577b34da6a3ce929d0e0e4736"));
-        assert!(!is_trace_id("abcdefghijklmnopqrs+/9"));
-        assert!(!is_trace_id("abcdefghijklmnopqrs-_"));
-    }
-
     fn field_200(message: &[u8]) -> String {
         <TraceProbe as prost::Message>::decode(message).expect("decodes").trace_id
     }
@@ -254,7 +232,7 @@ mod tests {
         assert_eq!(attach(untraced.clone(), None).expect("no trace"), untraced);
         assert_eq!(attach(traced.clone(), Some(TRACE)).expect("the same trace"), traced);
 
-        let other = attach(untraced, Some("abcdefghijklmnopqrs-_9")).expect("attached");
+        let other = attach(untraced, Some("nO0bQFINYxpW6itbcBpIaw")).expect("attached");
         let refused = attach(other, Some(TRACE)).expect_err("another trace is refused");
         assert_eq!(refused.code(), tonic::Code::InvalidArgument);
         assert!(refused.message().starts_with("trace_id:"));
@@ -267,7 +245,7 @@ mod tests {
         attach_field(&mut empty, Some(TRACE)).expect("set");
         assert_eq!(empty, TRACE);
         attach_field(&mut empty, Some(TRACE)).expect("the same trace");
-        let refused = attach_field(&mut empty, Some("abcdefghijklmnopqrs-_9")).expect_err("another");
+        let refused = attach_field(&mut empty, Some("nO0bQFINYxpW6itbcBpIaw")).expect_err("another");
         assert_eq!(refused.code(), tonic::Code::InvalidArgument);
         let mut untouched = String::new();
         attach_field(&mut untouched, None).expect("no trace");
