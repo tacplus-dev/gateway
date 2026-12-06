@@ -42,7 +42,10 @@ use gateway_model::types::services::tenantecho::tenantecho::tenant_echo_server::
     TenantEcho, TenantEchoServer,
 };
 use gateway_model::types::services::tenantecho::tenantecho::{
-    PingPigeonRequest, PingPigeonResponse, PingRequest, PingResponse,
+    PingPeerRequest, PingPeerResponse, PingPigeonRequest, PingPigeonResponse, PingRequest,
+    PingResponse, RecordApplyRequest, RecordApplyResponse, RecordChange, RecordChangesRequest,
+    RecordGetRequest, RecordGetResponse, RecordInsertIfAbsentRequest, RecordPutRequest,
+    RecordReplaceIfUnchangedRequest, RecordWriteResponse,
 };
 use gateway_model::types::sys::mcp::{McpRequest, McpResponse};
 use gateway_model::types::sys::tokenrequest::{TokenMintRequest, TokenMintResponse, X509MintRequest};
@@ -93,6 +96,57 @@ impl TenantEcho for Instance {
         &self,
         _: tonic::Request<PingPigeonRequest>,
     ) -> Result<tonic::Response<PingPigeonResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("not part of this test"))
+    }
+
+    async fn execute_record_put(
+        &self,
+        _: tonic::Request<RecordPutRequest>,
+    ) -> Result<tonic::Response<RecordWriteResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("not part of this test"))
+    }
+
+    async fn get_record(
+        &self,
+        _: tonic::Request<RecordGetRequest>,
+    ) -> Result<tonic::Response<RecordGetResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("not part of this test"))
+    }
+
+    async fn execute_record_insert_if_absent(
+        &self,
+        _: tonic::Request<RecordInsertIfAbsentRequest>,
+    ) -> Result<tonic::Response<RecordWriteResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("not part of this test"))
+    }
+
+    async fn execute_record_replace_if_unchanged(
+        &self,
+        _: tonic::Request<RecordReplaceIfUnchangedRequest>,
+    ) -> Result<tonic::Response<RecordWriteResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("not part of this test"))
+    }
+
+    async fn execute_record_apply(
+        &self,
+        _: tonic::Request<RecordApplyRequest>,
+    ) -> Result<tonic::Response<RecordApplyResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("not part of this test"))
+    }
+
+    type SubscribeRecordChangesStream = ReceiverStream<Result<RecordChange, tonic::Status>>;
+
+    async fn subscribe_record_changes(
+        &self,
+        _: tonic::Request<RecordChangesRequest>,
+    ) -> Result<tonic::Response<Self::SubscribeRecordChangesStream>, tonic::Status> {
+        Err(tonic::Status::unimplemented("not part of this test"))
+    }
+
+    async fn ping_peer(
+        &self,
+        _: tonic::Request<PingPeerRequest>,
+    ) -> Result<tonic::Response<PingPeerResponse>, tonic::Status> {
         Err(tonic::Status::unimplemented("not part of this test"))
     }
 
