@@ -122,12 +122,13 @@ test('attaching again replaces the first trace', async () => {
   assert.equal(tw().fetch, fetch0);
 });
 
-test('a link\'s trace is kept for the tab and taken out of the address bar', () => {
+test('a link\'s trace is held for the page, never stored, and taken out of the address bar', () => {
   win.history.replaceState(null, '', `/console/page?a=1&trace_id=${TOKEN}&b=2#frag`);
   assert.equal(traceFromLocation(lw()), TOKEN);
   assert.equal(win.location.href, 'https://app.example.com/console/page?a=1&b=2#frag');
-  assert.equal(win.sessionStorage.getItem('tacplus.trace'), TOKEN);
-  // Reloaded without it, the tab still has it.
+  assert.equal(win.sessionStorage.length, 0, 'a trace token is never stored');
+  assert.equal(win.localStorage.length, 0);
+  // Asked again on the same page, without it in the URL, the page still has it.
   assert.equal(traceFromLocation(lw()), TOKEN);
   endTrace(lw());
   assert.equal(traceFromLocation(lw()), null);
@@ -140,11 +141,10 @@ test('the address bar loses a lone trace_id entirely', () => {
 });
 
 test('a malformed trace_id is not kept but still leaves the address bar', () => {
-  for (const bad of ['notatoken', 'a.b', 'a..c', 'a.b.c.d', 'a.b.c%3Cx', `a.b.${'c'.repeat(1024)}`, '']) {
+  for (const bad of ['notatoken', 'a.b', 'a..c', 'a.b.c.d', 'a.b.c%3Cx', `a.b.${'c'.repeat(512)}`, '']) {
     win.history.replaceState(null, '', `/console/?x=1&trace_id=${bad}#h`);
     assert.equal(traceFromLocation(lw()), null, bad);
     assert.equal(win.location.href, 'https://app.example.com/console/?x=1#h');
-    assert.equal(win.sessionStorage.getItem('tacplus.trace'), null);
   }
   // Given twice it is no one token, as the gateway sees it too.
   win.history.replaceState(null, '', `/console/?trace_id=${TOKEN}&trace_id=${OTHER}`);
@@ -152,8 +152,9 @@ test('a malformed trace_id is not kept but still leaves the address bar', () => 
   assert.equal(win.location.href, 'https://app.example.com/console/');
 });
 
-test('a malformed link keeps the tab\'s earlier trace', () => {
-  win.sessionStorage.setItem('tacplus.trace', TOKEN);
+test('a malformed link keeps the page\'s earlier trace', () => {
+  win.history.replaceState(null, '', `/console/?trace_id=${TOKEN}`);
+  assert.equal(traceFromLocation(lw()), TOKEN);
   win.history.replaceState(null, '', '/console/?trace_id=junk');
   assert.equal(traceFromLocation(lw()), TOKEN);
 });

@@ -32,13 +32,13 @@ export interface TraceSource {
 /** The window attachTrace patches; `globalThis` in a browser. */
 export type TraceWindow = Pick<typeof globalThis, 'fetch' | 'WebSocket' | 'Request' | 'location'>;
 /** The window the link flow reads and rewrites. */
-export type TraceLocationWindow = Pick<typeof globalThis, 'location' | 'history' | 'sessionStorage'>;
+export type TraceLocationWindow = Pick<typeof globalThis, 'location' | 'history'>;
 
 const PARAM = 'trace_id';
-const STORAGE_KEY = 'tacplus.trace';
 // The gateway's own first filter (trace_param.rs): a compact JWS of a trace
-// token's size. Anything else it refuses outright, so it is never sent.
-const MAX_TOKEN = 1024;
+// token's size (the generated verifier's 512 bytes, tacplus#265). Anything
+// else it refuses outright, so it is never sent.
+const MAX_TOKEN = 512;
 const TOKEN_SHAPE = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/;
 
 /** Whether `value` is shaped like a trace token (not whether it verifies). */
@@ -145,11 +145,15 @@ export function attachTrace(token: string, win: TraceWindow = globalThis): () =>
   return detach;
 }
 
+// The page's trace from a link, held in memory only: a trace token is never
+// stored (tacplus#265), so a reload or a new tab ends it.
+const linked = new WeakMap<object, string>();
+
 /**
- * The trace this tab was sent: a `?trace_id=` in the page's URL is kept for
- * the tab (sessionStorage) and taken out of the address bar, so it is neither
- * in history nor copied on; without one, the tab's kept token. Null when
- * there is neither. A value not shaped like a token is dropped, not kept.
+ * The trace this page was sent: a `?trace_id=` in the page's URL is held for
+ * the page (in memory, never in storage) and taken out of the address bar, so
+ * it is neither in history nor copied on; without one, the page's held token.
+ * Null when there is neither. A value not shaped like a token is dropped.
  */
 export function traceFromLocation(win: TraceLocationWindow = globalThis): string | null {
   const { location, history } = win;
@@ -159,32 +163,16 @@ export function traceFromLocation(win: TraceLocationWindow = globalThis): string
     // Given twice, it is no one token: the gateway refuses it as well.
     const value = pairs.length === 1 ? new URLSearchParams(pairs[0]).get(PARAM) : null;
     if (value !== null && isTraceToken(value)) {
-      store(win, value);
+      linked.set(win, value);
       return value;
     }
   }
-  try {
-    return win.sessionStorage.getItem(STORAGE_KEY);
-  } catch {
-    return null;
-  }
+  return linked.get(win) ?? null;
 }
 
-/** Forgets the tab's trace from a link. */
+/** Forgets the page's trace from a link. */
 export function endTrace(win: TraceLocationWindow = globalThis): void {
-  try {
-    win.sessionStorage.removeItem(STORAGE_KEY);
-  } catch {
-    // Storage that cannot be used kept nothing.
-  }
-}
-
-function store(win: TraceLocationWindow, token: string) {
-  try {
-    win.sessionStorage.setItem(STORAGE_KEY, token);
-  } catch {
-    // Without storage the trace lasts this page only.
-  }
+  linked.delete(win);
 }
 
 const STYLE = `
