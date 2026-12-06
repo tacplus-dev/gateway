@@ -22,7 +22,7 @@ export interface TraceEventView {
 export interface TraceSource {
   /** Whether the caller's policy allows tracing; no icon otherwise. */
   allowed(): Promise<boolean>;
-  /** A new trace token (kernel-signed). */
+  /** A new trace token (kernel-signed: kernel.UserMint/MintTraceToken, kernel#113). */
   requestToken(): Promise<string>;
   /** Streams the trace's events (eventbus WatchTrace) until it ends or
    * `signal` aborts. */

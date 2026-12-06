@@ -190,13 +190,13 @@ Today main.rs's publisher drops the events: the topic it published to is gone, a
 
 ### Entry point: `?trace_id=` (#101)
 
-A REST or W2S request over HTTP may name a trace in the reserved query parameter `trace_id` (tacplus-dev/tacplus#265). It carries a **trace token**, never the bare id: a kernel-signed JWT with `aud` = `trace`, the 22-character base64url trace id in its `trace_id` claim, `exp` at most an hour out. Possession is all attaching takes.
+A REST or W2S request over HTTP may name a trace in the reserved query parameter `trace_id` (tacplus-dev/tacplus#265). It carries a **trace token**, never the bare id: a kernel-signed (EdDSA) JWS whose claims are exactly `aud` = `trace`, the 22-character base64url trace id in `trace_id`, `scope`, `requester`, `iat` and `exp` at most an hour later (kernel#113; a person's comes from `kernel.UserMint/MintTraceToken`). Possession is all attaching takes; watching needs a trace role too, and is eventbus's and kernel's check.
 
 - **The edge** (`trace_param::strip`, the outermost layer) takes the parameter off every request's URI before anything routes, forwards (the IdP and blob proxies) or logs it, and marks every response `Referrer-Policy: no-referrer`.
-- **The REST leg** verifies the token (`GatewayAuth::trace_of`: a key of the kernel JWKS, `aud`, `exp`, the id's shape) and sets its trace id into field 200 of the request before it is routed: unary, SSE (rotating or not), each WebSocket frame, the Mint fronts.
+- **The REST leg** verifies the token (`GatewayAuth::trace_of`, with the generated chassis's `verify_trace_token`, tacplus#265: a key of the kernel JWKS, EdDSA or ES256, exactly those claims, `aud`, the hour's cap, `exp`) and sets its trace id into field 200 of the request before it is routed: unary, SSE (rotating or not), each WebSocket frame, the Mint fronts.
 - **Refused**, `400` / `INVALID_ARGUMENT`, naming `trace_id` and never repeating the value: a value that is not shaped like a token (or the parameter given twice), and a body whose field 200 names another trace. A token that does not verify is **dropped silently**: the request goes on untraced.
 
-The console takes a `?trace_id=` link's token for its tab and attaches it to every same-origin call (webapp-login's `traceFromLocation`, `attachTrace`); its trace icon (`mountTraceIcon`) requests a token and watches the trace, over a `TraceSource` the app wires to kernel's and eventbus's clients.
+The console takes a `?trace_id=` link's token for its page (held in memory, never stored) and attaches it to every same-origin call (webapp-login's `traceFromLocation`, `attachTrace`); its trace icon (`mountTraceIcon`) requests a token and watches the trace, over a `TraceSource` the app wires to kernel's and eventbus's clients.
 
 ## Request Flow
 

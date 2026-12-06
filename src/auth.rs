@@ -1024,7 +1024,7 @@ pub(crate) mod tests {
     }
 
     /// A trace token's six claims for `trace_id` (a tenant scope, a person
-    /// requester), issued `age` seconds ago and lasting the hour the kernel gives.
+    /// requester, as kernel#113 writes them), issued `age` seconds ago and lasting the hour the kernel gives.
     pub(crate) fn trace_claims(trace_id: &str, age: i64) -> serde_json::Value {
         let iat = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1035,7 +1035,7 @@ pub(crate) mod tests {
             "aud": "trace",
             "trace_id": trace_id,
             "scope": "acme0001",
-            "requester": "/tenants/acme0001/users/alice",
+            "requester": "/users/alice",
             "iat": iat,
             "exp": iat + 3600,
         })
