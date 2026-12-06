@@ -475,7 +475,7 @@ async fn the_delegate_half_stays_off_the_client_path() {
 // carried; these pin that against a re-serialization through a type without it,
 // or a JSON→proto mapping that drops it.
 
-const TRACE_ID: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
+const TRACE_ID: &str = "paJayzqos0_8ZJp_FJp3rg";
 
 /// `proxy_grpc::handle`'s unary path: the gRPC caller's `trace_id` reaches kernel.
 #[tokio::test]

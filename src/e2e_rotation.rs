@@ -72,7 +72,8 @@ fn payload(n: usize) -> Vec<u8> {
         msg: Some(oauth_pb::session_request::Msg::SessionId(
             BROKER_SESSION_ID.to_string(),
         )),
-        trace_id: format!("{:032x}", n + 1),
+        // A valid trace id (22 base64url characters), distinct by its last four.
+        trace_id: format!("paJayzqos0_8ZJp_FJ{:04x}", n + 1),
         ..Default::default()
     }
     .encode_to_vec()

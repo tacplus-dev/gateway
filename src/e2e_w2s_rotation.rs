@@ -66,7 +66,7 @@ use crate::rotation::{Envelope, Frames};
 const STREAM_PATH: &str = "/eventbus.TraceSession/SubscribeTrace";
 /// oauth's `Session.BrokerSession`, a bidi stream: WebSocket.
 const BIDI_PATH: &str = "/oauth.Session/BrokerSession";
-const TRACE_ID: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
+const TRACE_ID: &str = "paJayzqos0_8ZJp_FJp3rg";
 /// `SessionRequest.session_id`: 32 random bytes, hex-encoded.
 const BROKER_SESSION_ID: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
 /// The events of a `SubscribeTrace` stream, one every `EVERY`.
@@ -691,8 +691,9 @@ async fn send(socket: &mut Socket, frame: serde_json::Value) {
         .expect("send a frame");
 }
 
+/// A valid trace id (22 base64url characters), distinct by its last four.
 fn trace_id(n: usize) -> String {
-    format!("{:032x}", n + 1)
+    format!("paJayzqos0_8ZJp_FJ{:04x}", n + 1)
 }
 
 fn message(n: usize, token: &str) -> serde_json::Value {

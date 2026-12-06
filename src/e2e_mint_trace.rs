@@ -50,7 +50,7 @@ use crate::proxy_grpc::ProxyState;
 use crate::rest_translation::{self, RestState};
 
 const TRUST_DOMAIN: &str = "mint-trace-e2e.test";
-const TRACE_ID: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
+const TRACE_ID: &str = "paJayzqos0_8ZJp_FJp3rg";
 
 // ── the backend ─────────────────────────────────────────────────────────────
 

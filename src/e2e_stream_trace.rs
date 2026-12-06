@@ -53,7 +53,7 @@ use crate::resolver::Resolver;
 use crate::rest_translation::{self, RestState};
 
 const TRUST_DOMAIN: &str = "stream-trace-e2e.test";
-const TRACE_ID: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
+const TRACE_ID: &str = "paJayzqos0_8ZJp_FJp3rg";
 /// `SessionRequest.session_id`: 32 random bytes, hex-encoded.
 const SESSION_ID: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
 
