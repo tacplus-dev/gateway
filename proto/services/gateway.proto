@@ -22,6 +22,20 @@ option (spec.grpc_s2s_client) = {service: "kernel.Mint"};
 // those calls to it.
 option (spec.grpc_s2s_client) = {service: "minter.Minter"};
 
+// TracePublisher is the gateway's publish of its own trace events (#101,
+// tacplus-dev/tacplus#265): the EXTERNAL_REQUEST/EXTERNAL_RESPONSE TraceEvent of
+// every traced call it proxies, to eventbus's ephemeral trace topic
+// (eventbus#63), whose WatchTrace streams show them to a trace's watchers. Each
+// event's tid is the tenant of the verified caller the gateway proxies for, so
+// a tenant's watch sees the edge's hop of its own callers whole. The gateway
+// publishes as itself.
+message TracePublisher {
+  option (spec.event_publish) = {
+    topic_ref: "eventbus.TraceEventBus.trace_events"
+    method_s2s: {auth_services: ["gateway"]}
+  };
+}
+
 // ExternalTlsMode controls how gateway provisions its public-facing TLS certificate.
 enum ExternalTlsMode {
   EXTERNAL_TLS_MODE_UNSPECIFIED = 0;
@@ -40,9 +54,6 @@ enum ExternalTlsMode {
 message Config {
 
   option (spec.grpc_config) = {service_name: "gateway"};
-  // The trace events gateway used to publish went to agentsensor's topic;
-  // agentsensor is a long-dead service (Jody, 2026-10-23) and the publish
-  // declaration is gone with it. Traces are dropped until a live sink exists.
 
   // How often to refresh health state (seconds). Default 5.
   int64 health_poll_interval_seconds = 1 [(spec.default_int) = 5];
