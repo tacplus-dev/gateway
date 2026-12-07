@@ -6,7 +6,7 @@
 // with PERMISSION_DENIED, as kernel does (the step-up).
 import assert from 'node:assert/strict';
 import { beforeEach, test } from 'node:test';
-import { ConfirmNeeded, SignIn, StepUpNeeded, providerStates, signedInWith, vouchedTenants, type LoginAuth, type SessionTokens } from '../src/flow.ts';
+import { ConfirmNeeded, SignIn, StepUpNeeded, identityFromToken, providerStates, signedInWith, vouchedTenants, type LoginAuth, type SessionTokens } from '../src/flow.ts';
 
 const ALPHA = '/tenants/alpha';
 const PEOPLE = '/tenants/people';
@@ -368,4 +368,44 @@ test('without an account manager, the account screens are not offered', async ()
   const { signIn } = await signedIn(credential(PEOPLE), PEOPLE);
   assert.equal(signIn.canManageAccount(), false);
   await assert.rejects(signIn.linkedAccounts());
+});
+
+// A token's payload is base64url of UTF-8 JSON (#105): non-ASCII claims read as
+// they were issued, and a payload that is not UTF-8 is refused as one that is
+// not JSON is.
+
+const EQUIPE = '/tenants/équipe';
+
+/** A JWT whose payload is `bytes`, as they are. */
+const jwtOfBytes = (bytes: Buffer) => `e30.${bytes.toString('base64url')}.sig`;
+
+test('an access token\'s non-ASCII claims read as issued', () => {
+  assert.deepEqual(identityFromToken(jwt({ sub: '用户', email: 'josé@example.com', namespace: EQUIPE })),
+    { subject: '用户', email: 'josé@example.com', tenant: EQUIPE });
+});
+
+test('a session credential\'s non-ASCII proofs read as issued', () => {
+  const cred = jwt({ sub: '/users/x1', namespace: PEOPLE, proofs: [{ idp_id: 'google', sub: 'gö-1', tenants: [EQUIPE], claims: { email: 'josé@example.com' } }] });
+  assert.deepEqual(signedInWith(cred), [{ idpId: 'google', subject: 'gö-1', email: 'josé@example.com' }]);
+  assert.deepEqual(vouchedTenants(cred), [EQUIPE]);
+});
+
+test('a non-ASCII tenant is active as issued, and a refresh names it to the mint', async () => {
+  const { signIn, tokens } = await signedIn(credential(EQUIPE, PEOPLE), EQUIPE);
+  assert.equal(signIn.activeTenant(), EQUIPE);
+  assert.equal((await signIn.current())?.tenant, EQUIPE);
+  assert.deepEqual(tokens.requests, [EQUIPE]);
+});
+
+test('a payload that is not UTF-8 is refused as one that is not JSON', () => {
+  const notJson = jwtOfBytes(Buffer.from('{"sub":'));
+  // 0xff never occurs in UTF-8; as Latin-1 it would read as "ÿ".
+  const notUtf8 = jwtOfBytes(Buffer.concat([Buffer.from('{"sub":"'), Buffer.from([0xff]), Buffer.from('","namespace":"/tenants/alpha","proofs":[{"idp_id":"google","tenants":["/tenants/alpha"]}]}')]));
+  // A byte order mark is not JSON whitespace: kept, it fails the parse as before.
+  const bom = jwtOfBytes(Buffer.from('\ufeff{"sub":"u1","namespace":"/tenants/alpha","proofs":[{"idp_id":"google","tenants":["/tenants/alpha"]}]}'));
+  for (const token of [notJson, notUtf8, bom]) {
+    assert.throws(() => identityFromToken(token));
+    assert.deepEqual(signedInWith(token), []);
+    assert.deepEqual(vouchedTenants(token), []);
+  }
 });

@@ -157,12 +157,21 @@ export interface SignedInWith {
   email?: string;
 }
 
+/** A JWT's claims: its base64url payload, decoded as the UTF-8 JSON it is.
+ * Throws for a token with no payload, or one that is not UTF-8 or not JSON. */
+function claimsOf(token: string): Record<string, unknown> {
+  const parts = token.split('.');
+  if (parts.length < 2) throw new Error('not a JWT');
+  const bytes = Uint8Array.from(atob(parts[1].replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));
+  // fatal: bytes that are not UTF-8 throw; ignoreBOM: a byte order mark is kept, and JSON.parse refuses it.
+  return JSON.parse(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes)) as Record<string, unknown>;
+}
+
 /** The proofs a session credential carries; empty for any other token. */
 function proofsOf(credential: string | null): Array<Record<string, unknown>> {
   if (!credential) return [];
   try {
-    const parts = credential.split('.');
-    const claims = JSON.parse(atob(parts[1].replace(/-/g, '+').replace(/_/g, '/'))) as Record<string, unknown>;
+    const claims = claimsOf(credential);
     return Array.isArray(claims.proofs) ? (claims.proofs as Array<Record<string, unknown>>) : [];
   } catch {
     return [];
@@ -225,10 +234,7 @@ export interface Identity {
  * check: the token came from the fleet's own mint over TLS, and nothing here
  * grants on it; the fleet checks it on every call. */
 export function identityFromToken(token: string): Identity {
-  const parts = token.split('.');
-  if (parts.length < 2) throw new Error('not a JWT');
-  const json = atob(parts[1].replace(/-/g, '+').replace(/_/g, '/'));
-  const claims = JSON.parse(json) as Record<string, unknown>;
+  const claims = claimsOf(token);
   const str = (k: string) => (typeof claims[k] === 'string' ? (claims[k] as string) : undefined);
   return { subject: str('sub') ?? '', email: str('email'), tenant: str('namespace') ?? '' };
 }
