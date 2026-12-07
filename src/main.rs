@@ -24,6 +24,7 @@ mod plain_http;
 mod spa;
 mod tls;
 mod trace_param;
+mod trace_publish;
 
 /// End-to-end proof that a call to a tenant-owned service is routed to the
 /// instance of the tenant its request names, and that every other service is
@@ -302,13 +303,15 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         cfg.root_ca.clone(),
     );
 
-    // 9. Trace publisher (shared between gRPC proxy and REST handler). The
-    // topic it published to belonged to agentsensor, a long-dead service; the
-    // proto no longer declares the publish, so traces are dropped until a live
-    // sink exists.
-    let trace_publisher: Arc<
-        dyn Fn(gateway_model::types::sys::trace::TraceEvent) + Send + Sync,
-    > = Arc::new(|_event| {});
+    // 9. Trace publisher (shared between gRPC proxy and REST handler): the
+    // gateway's own trace events go to eventbus's ephemeral trace topic
+    // (gateway.proto's TracePublisher, #101) through the generated publisher's
+    // bounded queue. A queue that does not take an event drops and counts it,
+    // logged once a minute: a publish never fails or holds up the call.
+    let trace_publisher = trace_publish::non_blocking(
+        sm.create_trace_publisher().await,
+        Arc::new(trace_publish::Dropped::default()),
+    );
 
     // 10. Build gRPC router: Mint (native tonic) + raw proxy for all other services.
     let sm_for_grpc_trace = Arc::clone(&sm);

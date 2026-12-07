@@ -91,6 +91,142 @@ pub struct ProxyState {
     pub sessions: Arc<crate::rotation::Sessions>,
 }
 
+/// A traced unary call's hop at the edge (#101, tacplus#265): what each of its
+/// trace events carries. `tid` and `peer` are the verified caller's the
+/// gateway proxies for (`GatewayAuth::trace_caller`), "" for a caller with no
+/// verified token; a response event adds the call's gRPC status and its time
+/// since it arrived.
+struct TraceHop {
+    trace_id: String,
+    tid: String,
+    peer: String,
+    start: std::time::Instant,
+}
+
+impl TraceHop {
+    fn request(&self, round: TraceRound) -> TraceEvent {
+        TraceEvent {
+            trace_id: self.trace_id.clone(),
+            round: Some(round),
+            kind: TraceEventKind::ExternalRequest.into(),
+            tid: self.tid.clone(),
+            peer: self.peer.clone(),
+            ..Default::default()
+        }
+    }
+
+    /// The response event: `status` the call's gRPC code, `error` set when it
+    /// failed.
+    fn response(&self, mut round: TraceRound, status: tonic::Code, error: String) -> TraceEvent {
+        round.timestamp_ms = now_ms();
+        TraceEvent {
+            trace_id: self.trace_id.clone(),
+            round: Some(round),
+            kind: TraceEventKind::ExternalResponse.into(),
+            error,
+            tid: self.tid.clone(),
+            peer: self.peer.clone(),
+            status: status as i32,
+            duration_ms: self.start.elapsed().as_millis() as i64,
+            ..Default::default()
+        }
+    }
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
+
+/// The gRPC status a header map carries (`grpc-status`), if any.
+fn grpc_status(headers: &http::HeaderMap) -> Option<tonic::Code> {
+    headers
+        .get("grpc-status")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<i32>().ok())
+        .map(tonic::Code::from_i32)
+}
+
+/// A traced call's response body: forwards it as it is, and publishes the
+/// call's response event once it has ended, with the status its trailers (or
+/// a trailers-only response's headers) carry, the backend's. A body dropped
+/// before its end (the client went away) is CANCELLED.
+struct TracedResponseBody {
+    inner: Body,
+    pending: Option<PendingResponseEvent>,
+}
+
+struct PendingResponseEvent {
+    hop: TraceHop,
+    round: TraceRound,
+    /// A trailers-only response's status, until trailers say otherwise.
+    status: Option<tonic::Code>,
+    publish: Arc<dyn Fn(TraceEvent) + Send + Sync>,
+}
+
+impl TracedResponseBody {
+    fn publish(&mut self, ended: bool) {
+        let Some(pending) = self.pending.take() else { return };
+        let (status, error) = match (pending.status, ended) {
+            (Some(tonic::Code::Ok), _) => (tonic::Code::Ok, String::new()),
+            (Some(code), _) => (code, format!("backend: {code:?}")),
+            (None, true) => (tonic::Code::Unknown, "backend: no grpc-status".to_string()),
+            (None, false) => (
+                tonic::Code::Cancelled,
+                "cancelled before the response ended".to_string(),
+            ),
+        };
+        (pending.publish)(pending.hop.response(pending.round, status, error));
+    }
+}
+
+impl http_body::Body for TracedResponseBody {
+    type Data = bytes::Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        let polled = Pin::new(&mut this.inner).poll_frame(cx);
+        match &polled {
+            Poll::Ready(Some(Ok(frame))) => {
+                if let (Some(trailers), Some(pending)) = (frame.trailers_ref(), this.pending.as_mut()) {
+                    if let Some(code) = grpc_status(trailers) {
+                        pending.status = Some(code);
+                    }
+                }
+            }
+            Poll::Ready(None) => this.publish(true),
+            Poll::Ready(Some(Err(_))) => {
+                if let Some(pending) = this.pending.as_mut() {
+                    pending.status.get_or_insert(tonic::Code::Unavailable);
+                }
+                this.publish(true);
+            }
+            Poll::Pending => {}
+        }
+        polled
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+impl Drop for TracedResponseBody {
+    fn drop(&mut self) {
+        self.publish(false);
+    }
+}
+
 /// Frame proto bytes as a gRPC message: [0u8 (no compression), 4-byte BE length, payload].
 pub fn frame_grpc(proto_bytes: &[u8]) -> Vec<u8> {
     let len = proto_bytes.len() as u32;
@@ -485,6 +621,7 @@ async fn handle_inner(
     req: Request<Body>,
     streaming_validation: StreamingValidation,
 ) -> Response {
+    let arrived = std::time::Instant::now();
     let path = req.uri().path().to_string();
 
     let package_service_id = match extract_service_id(&path) {
@@ -544,9 +681,9 @@ async fn handle_inner(
 
     let (parts, body) = req.into_parts();
 
-    // active_trace_id is set when a unary request carries a trace_id (field 200).
-    // It's used to publish a response trace event after the backend call completes.
-    let mut active_trace_id = String::new();
+    // `traced` is set when a unary request carries a trace_id (field 200): the
+    // hop its response event is published for once the call has ended.
+    let mut traced: Option<TraceHop> = None;
 
     // `tenant` is the call's target tenant, read off the request's route field
     // (`(spec.rpc).route_field`, a tid) for a route of a tenant-owned service,
@@ -683,15 +820,24 @@ async fn handle_inner(
                 // Trace: extract trace_id from proto field 200.
                 match <TraceProbe as prost::Message>::decode(proto_bytes) {
                     Ok(probe) if !probe.trace_id.is_empty() => {
-                        active_trace_id = probe.trace_id.clone();
-                        let round = (proxy.trace_round)();
+                        // Who the gateway proxies for: the token validate_c2s
+                        // verified above, read again only for a traced call.
+                        let (tid, peer) = proxy.auth.trace_caller(
+                            auth_policy,
+                            service_id,
+                            entitlement_service,
+                            &path,
+                            auth_header.as_deref(),
+                        );
+                        let hop = TraceHop {
+                            trace_id: probe.trace_id,
+                            tid,
+                            peer,
+                            start: arrived,
+                        };
                         // TODO: set typed rpc field using AccountingMethod lookup by path.
-                        (proxy.trace_publisher)(TraceEvent {
-                            trace_id: probe.trace_id.clone(),
-                            round: Some(round),
-                            kind: TraceEventKind::ExternalRequest.into(),
-                            ..Default::default()
-                        });
+                        (proxy.trace_publisher)(hop.request((proxy.trace_round)()));
+                        traced = Some(hop);
                     }
                     Ok(_) => {}
                     Err(e) => {
@@ -721,17 +867,10 @@ async fn handle_inner(
             .await
         {
             tracing::warn!(path = %path, error = %msg, "gRPC auth rejected");
-            if !active_trace_id.is_empty() {
-                let round = (proxy.trace_round)();
-                (proxy.trace_publisher)(TraceEvent {
-                    trace_id: active_trace_id,
-                    round: Some(round),
-                    kind: TraceEventKind::ExternalResponse.into(),
-                    error: msg.clone(),
-                    ..Default::default()
-                });
-            }
             let grpc_code = status_code_to_tonic(code);
+            if let Some(hop) = &traced {
+                (proxy.trace_publisher)(hop.response((proxy.trace_round)(), grpc_code, msg.clone()));
+            }
             return tonic_status_to_response(tonic::Status::new(grpc_code, msg));
         }
 
@@ -764,15 +903,12 @@ async fn handle_inner(
 
     if let Err(e) = channel.ready().await {
         tracing::error!(error = %e, service = service_id, path = %path, "gRPC proxy channel not ready");
-        if !active_trace_id.is_empty() {
-            let round = (proxy.trace_round)();
-            (proxy.trace_publisher)(TraceEvent {
-                trace_id: active_trace_id,
-                round: Some(round),
-                kind: TraceEventKind::ExternalResponse.into(),
-                error: format!("backend not ready: {}", e),
-                ..Default::default()
-            });
+        if let Some(hop) = &traced {
+            (proxy.trace_publisher)(hop.response(
+                (proxy.trace_round)(),
+                tonic::Code::Unavailable,
+                format!("backend not ready: {}", e),
+            ));
         }
         return tonic_status_to_response(tonic::Status::unavailable(format!(
             "backend not ready: {}",
@@ -781,29 +917,35 @@ async fn handle_inner(
     }
     match channel.call(tonic_req).await {
         Ok(response) => {
-            if !active_trace_id.is_empty() {
-                let round = (proxy.trace_round)();
-                (proxy.trace_publisher)(TraceEvent {
-                    trace_id: active_trace_id,
-                    round: Some(round),
-                    kind: TraceEventKind::ExternalResponse.into(),
-                    ..Default::default()
-                });
-            }
             let (parts, body) = response.into_parts();
-            Response::from_parts(parts, Body::new(body))
+            let body = Body::new(body);
+            match traced {
+                // The response event waits for the call's end: its status is
+                // in the trailers.
+                Some(hop) => {
+                    let pending = PendingResponseEvent {
+                        hop,
+                        round: (proxy.trace_round)(),
+                        status: grpc_status(&parts.headers),
+                        publish: Arc::clone(&proxy.trace_publisher),
+                    };
+                    let body = TracedResponseBody {
+                        inner: body,
+                        pending: Some(pending),
+                    };
+                    Response::from_parts(parts, Body::new(body))
+                }
+                None => Response::from_parts(parts, body),
+            }
         }
         Err(e) => {
             tracing::error!(error = %crate::resolver::error_chain(&e), service = service_id, path = %path, "gRPC proxy error");
-            if !active_trace_id.is_empty() {
-                let round = (proxy.trace_round)();
-                (proxy.trace_publisher)(TraceEvent {
-                    trace_id: active_trace_id,
-                    round: Some(round),
-                    kind: TraceEventKind::ExternalResponse.into(),
-                    error: format!("backend unavailable: {}", e),
-                    ..Default::default()
-                });
+            if let Some(hop) = &traced {
+                (proxy.trace_publisher)(hop.response(
+                    (proxy.trace_round)(),
+                    tonic::Code::Unavailable,
+                    format!("backend unavailable: {}", e),
+                ));
             }
             tonic_status_to_response(tonic::Status::unavailable(format!(
                 "backend unavailable: {}",

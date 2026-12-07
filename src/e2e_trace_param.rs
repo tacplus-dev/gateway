@@ -5,6 +5,10 @@
 //     trace (field 200) and produces the gateway's trace events for it; a
 //     request without one, or with a token that does not verify, carries no
 //     trace and produces none: nothing for anyone else;
+//   * those events reach eventbus: the request's and the response's, each
+//     with the caller's tid and peer (none for a caller of no tenant, as a
+//     person's login hop is), the response's with its status and duration;
+//     and an eventbus that takes nothing never fails or holds up the call;
 //   * a body naming another trace than the token's is refused, 400 /
 //     INVALID_ARGUMENT, and a malformed value too, neither repeating it;
 //   * the parameter is off the URI before anything behind the edge sees it,
@@ -15,7 +19,10 @@
 // `oauth.Auth` tonic server, the GENERATED `AuthServer`, which records the
 // trace_id of each `Authorize` it decoded. What is stood in for: oauth itself,
 // kernel (the trace tokens are signed here with a key the JWK cache holds) and
-// eventbus (the trace events go to a recording publisher, the watcher's feed).
+// eventbus: the events go through main.rs's `trace_publish::non_blocking` into
+// a bounded queue of the generated publisher's shape
+// (`ServiceManager::create_trace_publisher`, whose background task drains it
+// to eventbus over TLS as the gateway), read here at its other end.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -32,7 +39,8 @@ use gateway_key::keys;
 use gateway_model::s2sm::rest_dispatch::ROUTES;
 use gateway_model::types::services::oauth::oauth as oauth_pb;
 use gateway_model::types::sys::mcp::mcp::{McpRequest, McpResponse};
-use gateway_model::types::sys::trace::trace::{TraceEvent, TraceRequest};
+use gateway_model::types::sys::trace::trace::{TraceEvent, TraceEventKind, TraceRequest};
+use gateway_token::Token;
 use gateway_servicemanager::SpiffeServerCertVerifier;
 use gateway_x509::x509::{ImmutableCertChain, X509KeyUsage};
 use oauth_pb::auth_server::{Auth, AuthServer};
@@ -41,9 +49,18 @@ use crate::auth::tests::{expired_trace_token, jwk_for, trace_token};
 use crate::auth::GatewayAuth;
 use crate::health::{HealthWatcher, ServiceEndpoint};
 use crate::proxy_grpc::ProxyState;
+use crate::trace_publish::{self, Dropped};
 
 const TRUST_DOMAIN: &str = "trace-param-e2e.test";
 const AUTHORIZE: &str = "/oauth.Auth/Authorize";
+/// An AnyUser method: its caller is a verified user, in a tenant or not.
+const BROKER_CLI_AUTH: &str = "/oauth.Auth/BrokerCliAuth";
+/// The caller's tenant, a tid.
+const TID: &str = "t7k2m9q4";
+/// A CLI session id: 64 hex characters.
+const SESSION: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+/// The session id the stand-in refuses, PERMISSION_DENIED.
+const REFUSED: &str = "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100";
 /// The trace a token names: 22 base64url characters.
 const TRACE: &str = "Jp7xiQADgGIzqqKs6SJV9g";
 /// Another trace.
@@ -51,11 +68,13 @@ const OTHER: &str = "nO0bQFINYxpW6itbcBpIaw";
 
 // ── the backend ─────────────────────────────────────────────────────────────
 
-/// Records the trace_id of each `Authorize` it receives and answers it; every
-/// other Auth method is unimplemented: nothing here calls one.
+/// Records the trace_id of each `Authorize` and `BrokerCliAuth` it receives
+/// and answers it (`BrokerCliAuth` for the session `REFUSED`: PERMISSION_DENIED);
+/// every other Auth method is unimplemented: nothing here calls one.
 #[derive(Clone, Default)]
 struct AuthStandIn {
     authorize: Arc<Mutex<Vec<String>>>,
+    cli: Arc<Mutex<Vec<String>>>,
 }
 
 fn unused() -> tonic::Status {
@@ -105,9 +124,17 @@ impl Auth for AuthStandIn {
 
     async fn broker_cli_auth(
         &self,
-        _: tonic::Request<oauth_pb::CompleteCliAuthRequest>,
+        request: tonic::Request<oauth_pb::CompleteCliAuthRequest>,
     ) -> Result<tonic::Response<oauth_pb::CompleteCliAuthResponse>, tonic::Status> {
-        Err(unused())
+        let request = request.into_inner();
+        self.cli.lock().unwrap().push(request.trace_id);
+        if request.session_id == REFUSED {
+            return Err(tonic::Status::permission_denied("not this session"));
+        }
+        Ok(tonic::Response::new(oauth_pb::CompleteCliAuthResponse {
+            success: true,
+            ..Default::default()
+        }))
     }
 
     async fn broker_form_post_callback(
@@ -148,16 +175,43 @@ fn unused_verifier() -> Arc<SpiffeServerCertVerifier> {
     SpiffeServerCertVerifier::new(TRUST_DOMAIN, roots).expect("verifier")
 }
 
-/// The gateway under test, the stand-in behind it and the trace events the
-/// gateway published. Its JWK cache holds `kernel`'s key: the trace tokens it
+/// The gateway under test, the stand-ins behind it and what reached eventbus.
+/// Its JWK cache holds `kernel`'s key: the trace tokens and user tokens it
 /// signs are the kernel's.
 struct Gateway {
     router: axum::Router,
     oauth: AuthStandIn,
-    events: Arc<Mutex<Vec<TraceEvent>>>,
+    eventbus: EventbusStandIn,
 }
 
+/// Eventbus, as the gateway's trace publisher reaches it: the other end of the
+/// publisher's bounded queue. `arrived` is every event that reached it so far,
+/// in order; `dropped` counts what the queue did not take.
+struct EventbusStandIn {
+    queue: Mutex<tokio::sync::mpsc::Receiver<TraceEvent>>,
+    arrived: Mutex<Vec<TraceEvent>>,
+    dropped: Arc<Dropped>,
+}
+
+impl EventbusStandIn {
+    fn arrived(&self) -> Vec<TraceEvent> {
+        let mut arrived = self.arrived.lock().unwrap();
+        while let Ok(event) = self.queue.lock().unwrap().try_recv() {
+            arrived.push(event);
+        }
+        arrived.clone()
+    }
+}
+
+/// The generated publisher's queue depth.
+const QUEUE: usize = 256;
+
 async fn gateway(kernel: &keys::ImmutableKey) -> Gateway {
+    gateway_with_queue(kernel, QUEUE).await
+}
+
+/// The gateway, its trace publisher's queue holding `queue` events at most.
+async fn gateway_with_queue(kernel: &keys::ImmutableKey, queue: usize) -> Gateway {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let oauth = AuthStandIn::default();
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind oauth");
@@ -179,8 +233,11 @@ async fn gateway(kernel: &keys::ImmutableKey) -> Gateway {
         }],
     );
 
-    let events = Arc::new(Mutex::new(Vec::new()));
-    let published = Arc::clone(&events);
+    // main.rs's wiring, over a queue of the generated publisher's shape.
+    let (tx, rx) = tokio::sync::mpsc::channel::<TraceEvent>(queue);
+    let dropped = Arc::new(Dropped::default());
+    let trace_publisher =
+        trace_publish::non_blocking(Arc::new(move |event| tx.try_send(event)), Arc::clone(&dropped));
     let proxy = Arc::new(ProxyState {
         resolver: Arc::new(crate::resolver::Resolver::plaintext_backends(
             HealthWatcher::seeded(endpoints),
@@ -190,7 +247,7 @@ async fn gateway(kernel: &keys::ImmutableKey) -> Gateway {
             Arc::new(JwkCache::seeded(vec![jwk_for(kernel)])),
             false,
         )),
-        trace_publisher: Arc::new(move |event| published.lock().unwrap().push(event)),
+        trace_publisher,
         trace_round: Box::new(Default::default),
         sessions: Default::default(),
     });
@@ -199,16 +256,68 @@ async fn gateway(kernel: &keys::ImmutableKey) -> Gateway {
     Gateway {
         router,
         oauth,
-        events,
+        eventbus: EventbusStandIn {
+            queue: Mutex::new(rx),
+            arrived: Mutex::new(Vec::new()),
+            dropped,
+        },
     }
 }
 
-fn authorize_path() -> &'static str {
+fn http_path(grpc_path: &str) -> &'static str {
     ROUTES
         .iter()
-        .find(|r| r.grpc_path == AUTHORIZE)
-        .expect("the generated ROUTES table must carry oauth.Auth/Authorize")
+        .find(|r| r.grpc_path == grpc_path)
+        .unwrap_or_else(|| panic!("the generated ROUTES table must carry {grpc_path}"))
         .http_path
+}
+
+fn authorize_path() -> &'static str {
+    http_path(AUTHORIZE)
+}
+
+/// A user token for oauth signed by `kernel`: user `u7alice` of tenant acme,
+/// acting in tenant `tid`.
+fn user_header(kernel: &keys::ImmutableKey, tid: &str) -> String {
+    let mut token = Token::new();
+    token.set_kid(kernel.id()).expect("kid");
+    token.set_alg(kernel.alg()).expect("alg");
+    token.set_issuer("trace-param-e2e").expect("iss");
+    token.set_subject("u7alice").expect("sub");
+    token.set_audience("oauth").expect("aud");
+    token.set_namespace("/tenants/acme").expect("namespace");
+    token.set_custom_field("tid", serde_json::json!(tid)).expect("tid");
+    token.set_sub_type("user").expect("sub_type");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs() as i64;
+    token.set_expiration(now + 3600).expect("exp");
+    token.sign(kernel).expect("sign");
+    format!("Bearer {}", token.base64().expect("base64"))
+}
+
+/// POSTs a BrokerCliAuth for `session` as `user` (an Authorization header),
+/// on the trace `token` attaches.
+async fn broker_cli_auth(
+    router: &axum::Router,
+    user: &str,
+    token: &str,
+    session: &str,
+) -> axum::response::Response {
+    router
+        .clone()
+        .oneshot(
+            Request::post(format!("{}?trace_id={token}", http_path(BROKER_CLI_AUTH)))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, user)
+                .body(axum::body::Body::from(
+                    serde_json::json!({"sessionId": session}).to_string(),
+                ))
+                .expect("request"),
+        )
+        .await
+        .expect("router answers")
 }
 
 /// An Authorize request's JSON, naming `trace` in its own `traceId` when given.
@@ -268,10 +377,10 @@ async fn a_verified_trace_token_traces_its_request_and_nobody_elses() {
     let body = text(response).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(*gw.oauth.authorize.lock().unwrap(), vec![TRACE.to_string()]);
-    let traced = gw.events.lock().unwrap().len();
+    let traced = gw.eventbus.arrived().len();
     assert!(traced > 0, "the gateway publishes its events for the trace");
     assert!(
-        gw.events.lock().unwrap().iter().all(|e| e.trace_id == TRACE),
+        gw.eventbus.arrived().iter().all(|e| e.trace_id == TRACE),
         "every event is the token's trace's"
     );
 
@@ -289,7 +398,99 @@ async fn a_verified_trace_token_traces_its_request_and_nobody_elses() {
         vec![TRACE.to_string(), String::new(), String::new(), String::new()],
         "a request without a verified token carries no trace"
     );
-    assert_eq!(gw.events.lock().unwrap().len(), traced, "and produces no event");
+    assert_eq!(gw.eventbus.arrived().len(), traced, "and produces no event");
+}
+
+/// The edge's hop reaches eventbus, request and response, on the token's
+/// trace, each carrying who the gateway proxied for: the caller's tid and
+/// compact subject. A caller of no tenant (a person's login hop: Authorize
+/// authenticates nobody) carries neither, and a tenant's watch shows its hop
+/// as a marker. The response says how the call ended and how long it took.
+#[tokio::test]
+async fn the_edge_hop_reaches_eventbus_with_the_callers_tenant() {
+    let kernel = keys::generate_ed25519_key().expect("kernel key");
+    let gw = gateway(&kernel).await;
+    let token = trace_token(&kernel, TRACE);
+    let request_kind: i32 = TraceEventKind::ExternalRequest.into();
+    let response_kind: i32 = TraceEventKind::ExternalResponse.into();
+
+    // The login hop: no caller, so no tenant and no peer.
+    let response = authorize(&gw.router, Some(&format!("trace_id={token}")), request(None)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    text(response).await;
+    let login = gw.eventbus.arrived();
+    assert_eq!(
+        login.iter().map(|e| e.kind).collect::<Vec<_>>(),
+        vec![request_kind, response_kind],
+        "{login:?}"
+    );
+    for event in &login {
+        assert_eq!(event.trace_id, TRACE);
+        assert_eq!(event.tid, "", "a caller of no tenant: {event:?}");
+        assert_eq!(event.peer, "", "and no subject: {event:?}");
+        assert!(event.round.is_some(), "{event:?}");
+    }
+    assert_eq!(login[1].status, 0, "OK");
+    assert_eq!(login[1].error, "");
+
+    // A user in tenant TID: both events carry its tid and its subject.
+    let user = user_header(&kernel, TID);
+    let response = broker_cli_auth(&gw.router, &user, &token, SESSION).await;
+    let status = response.status();
+    let body = text(response).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(*gw.oauth.cli.lock().unwrap(), vec![TRACE.to_string()]);
+    let hop = gw.eventbus.arrived()[2..].to_vec();
+    assert_eq!(
+        hop.iter().map(|e| e.kind).collect::<Vec<_>>(),
+        vec![request_kind, response_kind],
+        "{hop:?}"
+    );
+    for event in &hop {
+        assert_eq!(event.trace_id, TRACE);
+        assert_eq!(event.tid, TID, "the caller's tenant: {event:?}");
+        assert_eq!(event.peer, "/tenants/acme/users/u7alice", "its subject: {event:?}");
+    }
+    assert_eq!((hop[0].status, hop[0].duration_ms), (0, 0), "a request event has neither");
+    assert_eq!(hop[1].status, 0, "OK");
+    assert!(hop[1].duration_ms >= 0);
+
+    // The backend refuses: the response event says so, with its code.
+    let response = broker_cli_auth(&gw.router, &user, &token, REFUSED).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    text(response).await;
+    let refused = gw.eventbus.arrived()[4..].to_vec();
+    assert_eq!(refused.len(), 2, "{refused:?}");
+    assert_eq!(refused[1].kind, response_kind);
+    assert_eq!(refused[1].tid, TID);
+    assert_eq!(refused[1].status, tonic::Code::PermissionDenied as i32, "{refused:?}");
+    assert!(!refused[1].error.is_empty(), "a failed call's event has an error");
+
+    // Nothing of either token is in any event.
+    let user_token = user.trim_start_matches("Bearer ");
+    for event in gw.eventbus.arrived() {
+        let shown = format!("{event:?}");
+        assert!(!shown.contains(token.as_str()) && !shown.contains(user_token), "{shown}");
+    }
+    assert_eq!(gw.eventbus.dropped.total(), 0);
+}
+
+/// An eventbus that takes nothing (its queue full) never fails the call or
+/// holds it up: the call is answered on its trace, and what the queue did not
+/// take is counted.
+#[tokio::test]
+async fn a_full_publisher_queue_never_fails_the_call() {
+    let kernel = keys::generate_ed25519_key().expect("kernel key");
+    let gw = gateway_with_queue(&kernel, 1).await;
+    let token = trace_token(&kernel, TRACE);
+
+    let response = authorize(&gw.router, Some(&format!("trace_id={token}")), request(None)).await;
+    let status = response.status();
+    let body = text(response).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(*gw.oauth.authorize.lock().unwrap(), vec![TRACE.to_string()]);
+    assert_eq!(gw.eventbus.dropped.total(), 1, "the response event found the queue full");
+    assert_eq!(gw.eventbus.arrived().len(), 1, "the request event is what arrived");
 }
 
 /// One trace per request: a body naming another trace than the token's is

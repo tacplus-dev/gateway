@@ -295,6 +295,33 @@ impl GatewayAuth {
         }
     }
 
+    /// What the gateway's trace events say of the caller it proxies for (#101,
+    /// tacplus#265): its `tid` ("" outside a tenant) and its compact subject,
+    /// by the generated `trace_caller`, as a generated wrapper's events say of
+    /// theirs. Read only off a token `verify_c2s` verifies for this route:
+    /// a caller with no verified token (`NoAuth`, as a person's login hop is,
+    /// or a `dev-bypass` passthrough) is ("", ""), never what an unverified
+    /// header claims.
+    pub fn trace_caller(
+        &self,
+        auth_policy: gateway_model::s2sm::rest_dispatch::AuthPolicy,
+        service_id: &str,
+        entitlement_service: &str,
+        grpc_path: &str,
+        auth_header: Option<&str>,
+    ) -> (String, String) {
+        match self.verify_c2s(
+            auth_policy,
+            service_id,
+            entitlement_service,
+            grpc_path,
+            auth_header,
+        ) {
+            Ok(Some(_)) => gateway_token::trace_caller(auth_header),
+            _ => (String::new(), String::new()),
+        }
+    }
+
     /// The trace a `?trace_id=` trace token attaches its request to (#101):
     /// the trace id inside it, when the generated chassis's
     /// `verify_trace_token` (tacplus#265: a key of the kernel JWKS, EdDSA or
