@@ -230,6 +230,21 @@ mod tests {
         assert!(!body.contains("SCHEMATIC"), "{body}");
     }
 
+    /// A module's index.html asked for by name is what its fallback serves,
+    /// bootstrap included (#104).
+    #[tokio::test]
+    async fn a_modules_explicit_index_carries_the_bootstrap_object() {
+        crate::spa::init_bootstrap("");
+        let fleet = Fleet::new();
+
+        let (_, fallback_headers, fallback) = get(&fleet.router(), "/-/apps/tenantecho/", None).await;
+        let (status, headers, body) = get(&fleet.router(), "/-/apps/tenantecho/index.html", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(text(&body).contains("<script>window.__TACPLUS__={"), "{}", text(&body));
+        assert_eq!(body, fallback);
+        assert_eq!(headers[header::CONTENT_TYPE], fallback_headers[header::CONTENT_TYPE]);
+    }
+
     /// An unknown path under a module is that module's client-side route: its
     /// own index.html, never the gateway's.
     #[tokio::test]

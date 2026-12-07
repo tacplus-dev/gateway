@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, LazyLock, OnceLock, RwLock};
@@ -183,6 +184,9 @@ pub(crate) async fn serve_dir(root: &Path, path: &str) -> Option<Response> {
             return Some((StatusCode::BAD_REQUEST, "invalid path").into_response());
         }
     };
+    // The root's own index.html, asked for by name, is the fallback's: bootstrap injected (#104).
+    let index = tokio::fs::canonicalize(root.join("index.html")).await.ok();
+    let file_path = file_path.filter(|file_path| Some(file_path) != index.as_ref());
     if let Some(file_path) = file_path {
         if let Ok(data) = tokio::fs::read(&file_path).await {
             let mime = mime_guess::from_path(path).first_or_octet_stream();
@@ -217,8 +221,13 @@ pub(crate) async fn serve_dir(root: &Path, path: &str) -> Option<Response> {
 }
 
 fn serve_from_embedded(path: &str) -> Response {
-    // Try to serve the exact file
-    if let Some(content) = WebAssets::get(path) {
+    serve_assets(path, |p| WebAssets::get(p).map(|file| file.data))
+}
+
+/// `serve_from_embedded` over `asset`, the embedded file lookup.
+fn serve_assets(path: &str, asset: impl Fn(&str) -> Option<Cow<'static, [u8]>>) -> Response {
+    // Try to serve the exact file; index.html is the fallback's, bootstrap injected (#104)
+    if let Some(data) = asset(path).filter(|_| !names_the_index(path)) {
         let mime = mime_guess::from_path(path).first_or_octet_stream();
         return (
             StatusCode::OK,
@@ -226,22 +235,30 @@ fn serve_from_embedded(path: &str) -> Response {
                 (header::CONTENT_TYPE, mime.as_ref().to_string()),
                 (header::CACHE_CONTROL, "public, max-age=3600".to_string()),
             ],
-            content.data.to_vec(),
+            data.to_vec(),
         )
             .into_response();
     }
 
     // SPA fallback: serve index.html for all unmatched routes, with bootstrap config
-    if let Some(index) = WebAssets::get("index.html") {
+    if let Some(index) = asset("index.html") {
         return (
             StatusCode::OK,
             [(header::CONTENT_TYPE, "text/html; charset=utf-8".to_string())],
-            inject_bootstrap(&index.data),
+            inject_bootstrap(&index),
         )
             .into_response();
     }
 
     placeholder_response()
+}
+
+/// True when `path` names the root's index.html (`index.html`, `./index.html`).
+fn names_the_index(path: &str) -> bool {
+    Path::new(path)
+        .components()
+        .filter(|c| !matches!(c, Component::CurDir))
+        .eq([Component::Normal("index.html".as_ref())])
 }
 
 fn placeholder_response() -> Response {
@@ -372,6 +389,48 @@ mod tests {
         let response = serve_from_disk(&fixture.root(), "dashboard/settings").await;
         assert_eq!(response.status(), StatusCode::OK);
         assert!(body_of(response).await.starts_with(b"<html>"));
+    }
+
+    /// A response's status, Content-Type and body.
+    async fn parts_of(response: Response) -> (StatusCode, Option<axum::http::HeaderValue>, Vec<u8>) {
+        let status = response.status();
+        let content_type = response.headers().get(header::CONTENT_TYPE).cloned();
+        (status, content_type, body_of(response).await)
+    }
+
+    /// Asking for the root's index.html by name is served what the SPA
+    /// fallback serves, bootstrap included (#104); another file is served as is.
+    #[tokio::test]
+    async fn an_explicit_index_html_is_served_as_the_fallback_is() {
+        init_bootstrap("");
+        let fixture = Fixture::new();
+        let fallback = parts_of(serve_from_disk(&fixture.root(), "dashboard/settings").await).await;
+        assert!(String::from_utf8_lossy(&fallback.2).contains("window.__TACPLUS__="));
+
+        for path in ["index.html", "./index.html"] {
+            let explicit = parts_of(serve_from_disk(&fixture.root(), path).await).await;
+            assert_eq!(explicit, fallback, "{path}: {}", String::from_utf8_lossy(&explicit.2));
+        }
+        assert_eq!(body_of(serve_from_disk(&fixture.root(), "app.js").await).await, b"console.log(1)");
+    }
+
+    /// The same for the embedded dist/ (#104), over assets given here.
+    #[tokio::test]
+    async fn an_explicit_embedded_index_html_is_served_as_the_fallback_is() {
+        init_bootstrap("");
+        let asset = |path: &str| match path {
+            "index.html" => Some(Cow::Borrowed(&b"<html><head></head>embedded</html>"[..])),
+            "app.js" => Some(Cow::Borrowed(&b"console.log(1)"[..])),
+            _ => None,
+        };
+        let fallback = parts_of(serve_assets("dashboard/settings", asset)).await;
+        assert!(String::from_utf8_lossy(&fallback.2).contains("window.__TACPLUS__="));
+
+        let explicit = parts_of(serve_assets("index.html", asset)).await;
+        assert_eq!(explicit, fallback, "{}", String::from_utf8_lossy(&explicit.2));
+        let other = serve_assets("app.js", asset);
+        assert_eq!(other.headers()[header::CACHE_CONTROL], "public, max-age=3600");
+        assert_eq!(body_of(other).await, b"console.log(1)");
     }
 
     /// A symlink inside the root pointing out of it is the escape the component
