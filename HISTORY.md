@@ -47,3 +47,6 @@ Append-only: add entries at the end, never edit or remove one (CI enforces it). 
 - 2026-12-01 looper release v0.3.1 (https://github.com/tacplus-dev/gateway/releases/tag/v0.3.1)
 - 2026-12-02 looper issue Security checks: cargo-deny fails 22 tacplus-generated chassis crates as unlicensed (HIGH, blocking); pin the tacplus 2.6 patch that carries tacplus#368 (#36)
 - 2026-12-01 looper issue e2e rotation with a generated C2S backend and generated client through the gateway (tacplus#323) (#68)
+- 2026-12-07 looper issue UTF-8 JWT claims are decoded as Latin-1 bytes (#105)
+- 2026-12-07 looper issue Plain HTTP redirects truncate IPv6 hosts (#106)
+- 2026-12-07 looper issue Direct index.html requests omit the web app bootstrap (#104)
