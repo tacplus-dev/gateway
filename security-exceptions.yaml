@@ -23,11 +23,28 @@
 # image's finding is where the image is (its reference), not its Dockerfile, so the
 # entry is scoped to the pinned digest: it stops matching once the relock moves it
 # (then drop it).
+#
+# #107: CVE-2026-107494 and CVE-2026-124709 (OpenSSL 3.5.9-1~deb13u1: libssl3t64 and
+# openssl-provider-legacy, HIGH) in the same base build 8aa5a7bf. The same shape as
+# #75's: Debian's fix is 3.5.10-1~deb13u1 (trixie-security, 2026-12-04), the release
+# stage upgrades to it from the 20261206 snapshot and fails below it, the scan reads
+# the FROM. Applied by the project looper under #75's rule for the Dockerfiles' bases
+# (2026-12-07; Jody can reverse it on #107); same expiry and lapse as #75's entry.
 exceptions:
   - id: CVE-2026-124851
     where: "image debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0*"
     reason: "#75, libzstd1 in the base debian:trixie-slim lags Debian's fix; the release stage upgrades to 1.5.7+dfsg-1+deb13u1 at build and fails below it; lapses when the base digest moves to a build carrying deb13u1"
     decided_by: "jodydadescott (on #75, 2026-11-29)"
+    expires: 2026-12-31
+  - id: CVE-2026-107494
+    where: "image debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0*"
+    reason: "#107, OpenSSL (libssl3t64, openssl-provider-legacy) in the base debian:trixie-slim lags Debian's fix; the release stage upgrades to 3.5.10-1~deb13u1 at build and fails below it; lapses when the base digest moves to a build carrying 3.5.10-1~deb13u1"
+    decided_by: "project looper under jodydadescott's #75 rule for the Dockerfiles' bases (on #107, 2026-12-07)"
+    expires: 2026-12-31
+  - id: CVE-2026-124709
+    where: "image debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0*"
+    reason: "#107, OpenSSL (libssl3t64, openssl-provider-legacy) in the base debian:trixie-slim lags Debian's fix; the release stage upgrades to 3.5.10-1~deb13u1 at build and fails below it; lapses when the base digest moves to a build carrying 3.5.10-1~deb13u1"
+    decided_by: "project looper under jodydadescott's #75 rule for the Dockerfiles' bases (on #107, 2026-12-07)"
     expires: 2026-12-31
   - id: javascript.lang.security.detect-insecure-websocket.detect-insecure-websocket
     where: src/e2e_stream_trace.rs

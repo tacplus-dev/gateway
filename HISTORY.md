@@ -50,3 +50,4 @@ Append-only: add entries at the end, never edit or remove one (CI enforces it). 
 - 2026-12-07 looper issue UTF-8 JWT claims are decoded as Latin-1 bytes (#105)
 - 2026-12-07 looper issue Plain HTTP redirects truncate IPv6 hosts (#106)
 - 2026-12-07 looper issue Direct index.html requests omit the web app bootstrap (#104)
+- 2026-12-07 looper issue Release image: OpenSSL 3.5.9 HIGHs (CVE-2026-107494, CVE-2026-124709) in the pinned trixie-slim base; the release stage upgrades to 3.5.10-1~deb13u1 from the 20261206 snapshot, floors it, the base digest excepted as #75 (#107)
