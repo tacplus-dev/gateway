@@ -178,15 +178,14 @@ The gateway checks `aud` (audience) against the **target service**, not "gateway
 
 ## Trace Pipeline
 
-Every message flowing through `proxy_grpc` is checked for `trace_id` (proto field 200). When present:
+A unary call through `proxy_grpc` (gRPC, or REST translated to it) whose request carries a `trace_id` (proto field 200) is a traced hop at the edge:
 
-1. Gateway publishes a `TraceEvent` with the `trace_id`, current `TraceRound`, and gRPC method path.
-2. The trace publisher sends events to EventBus via a direct bidi stream (`PublishTraceEventBusTraceEvents`).
-3. EventBus dispatches to Kafka, which feeds `WatchTrace` subscribers.
+1. Once the caller's token is verified, the gateway publishes an `EXTERNAL_REQUEST` `TraceEvent`: the `trace_id`, its `TraceRound`, and the verified caller's `tid` and compact subject (`peer`) by the generated `trace_caller`; both are empty for a caller with no verified token (a `NoAuth` route, e.g. a person's login hop), which a tenant's watch shows only as a marker.
+2. When the call ends, an `EXTERNAL_RESPONSE` event: the same, plus the gRPC `status` (the backend's, from its trailers; the gateway's own refusal's, or `UNAVAILABLE` for an unreachable backend), `duration_ms` since the request arrived and, on failure, `error` (a code, never the backend's message).
+3. Both go through `trace_publish::non_blocking` to the generated publisher (`ServiceManager::create_trace_publisher`, from gateway.proto's `TracePublisher` declaration): a bounded queue a background task drains to eventbus's ephemeral trace topic (`eventbus.TraceEventBus.trace_events`, tacplus-dev/eventbus#63) as the gateway. A full or stopped queue drops and counts the event, logged at most once a minute; a publish never fails or holds up the call.
+4. Eventbus fans the events out to the `WatchTrace` streams of the trace, a tenant-scoped watch seeing a hop of another tenant (or of none) as a `CROSSED_CONTEXT` marker.
 
-This works for both unary and streaming RPCs because `proxy_grpc` inspects every message frame.
-
-Today main.rs's publisher drops the events: the topic it published to is gone, and the gateway publishes again once eventbus's ephemeral trace topic exists (tacplus-dev/eventbus#63; PROPOSALS.md).
+Streams carry their trace to the backend in every frame but publish no gateway event (PROPOSALS.md). gateway.Mint is served by its own tonic route, not `proxy_grpc`, and publishes no trace event.
 
 ### Entry point: `?trace_id=` (#101)
 
