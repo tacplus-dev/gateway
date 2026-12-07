@@ -51,3 +51,4 @@ Append-only: add entries at the end, never edit or remove one (CI enforces it). 
 - 2026-12-07 looper issue Plain HTTP redirects truncate IPv6 hosts (#106)
 - 2026-12-07 looper issue Direct index.html requests omit the web app bootstrap (#104)
 - 2026-12-07 looper issue Release image: OpenSSL 3.5.9 HIGHs (CVE-2026-107494, CVE-2026-124709) in the pinned trixie-slim base; the release stage upgrades to 3.5.10-1~deb13u1 from the 20261206 snapshot, floors it, the base digest excepted as #75 (#107)
+- 2026-12-07 agent issue Cargo.lock: serde_json 1.0.149 -> 1.0.157 (RUSTSEC-2026-0649, -0650; also tests/rotation/server from 1.0.154) and curve25519-dalek 5.0.0 -> 5.1.0 (RUSTSEC-2026-0620), lockfile-only; the two test-only ws:// semgrep exceptions dropped, looper-scan reads them as test code since looper 13c8eed (#31, https://rustsec.org/advisories/RUSTSEC-2026-0620)

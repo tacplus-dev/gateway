@@ -2,9 +2,10 @@
 # (looper-scan, tacplus-dev/looper README: Security checks). Each entry needs an id,
 # a reason, who decided and when it expires; an expired one fails the checks again.
 #
-# #31: the test-only ws:// semgrep finding and the unmaintained crates only the
-# generated chassis and axum-server still lock. Decided by Jody on #31,
-# 2026-11-11; they expire on 2027-02-11.
+# #31: the unmaintained crates only the generated chassis and axum-server still
+# lock. Decided by Jody on #31, 2026-11-11; they expire on 2027-02-11. (#31's
+# test-only ws:// semgrep findings need none since looper-scan reads a file a
+# #[cfg(test)] mod declares as test code, tacplus-dev/looper 13c8eed.)
 #
 # #42: trivy's DS-0026 (no HEALTHCHECK) in this repository's Dockerfiles. Kubernetes
 # ignores a Docker HEALTHCHECK: the pod's probes, which the operator renders, and the
@@ -46,16 +47,6 @@ exceptions:
     reason: "#107, OpenSSL (libssl3t64, openssl-provider-legacy) in the base debian:trixie-slim lags Debian's fix; the release stage upgrades to 3.5.10-1~deb13u1 at build and fails below it; lapses when the base digest moves to a build carrying 3.5.10-1~deb13u1"
     decided_by: "project looper under jodydadescott's #75 rule for the Dockerfiles' bases (on #107, 2026-12-07)"
     expires: 2026-12-31
-  - id: javascript.lang.security.detect-insecure-websocket.detect-insecure-websocket
-    where: src/e2e_stream_trace.rs
-    reason: "src/e2e_stream_trace.rs: a #[cfg(test)] end-to-end test's plaintext ws:// to the router it serves itself on 127.0.0.1; no shipped code opens a ws:// connection (#31)"
-    decided_by: jodydadescott
-    expires: 2027-02-11
-  - id: javascript.lang.security.detect-insecure-websocket.detect-insecure-websocket
-    where: src/e2e_mcp_tenant.rs
-    reason: "src/e2e_mcp_tenant.rs: a #[cfg(test)] end-to-end test's plaintext ws:// to the router it serves itself on 127.0.0.1; no shipped code opens a ws:// connection (#31)"
-    decided_by: jodydadescott
-    expires: 2027-02-11
   - id: RUSTSEC-2025-0134
     where: Cargo.lock
     reason: "rustls-pemfile, unmaintained, no fix: the gateway's own code no longer uses it (#31), but axum-server 0.7 and the generated chassis still lock it (tacplus-dev/tacplus#308)"
