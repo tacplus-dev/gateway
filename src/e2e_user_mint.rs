@@ -165,6 +165,13 @@ impl UserMint for KernelStandIn {
         Err(unused())
     }
 
+    async fn mint_trace_token(
+        &self,
+        _: tonic::Request<kernel_pb::TraceTokenRequest>,
+    ) -> Result<tonic::Response<kernel_pb::TraceTokenResponse>, tonic::Status> {
+        Err(unused())
+    }
+
     type BrokerUserMintMcpSessionStream =
         tokio_stream::Empty<Result<McpResponse, tonic::Status>>;
 
