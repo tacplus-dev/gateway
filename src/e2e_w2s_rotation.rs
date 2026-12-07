@@ -460,7 +460,8 @@ impl Fixture {
                     .header("authorization", token)
                     .header("x-tacplus-session", session)
                     .body(Body::from(
-                        serde_json::json!({ "traceId": TRACE_ID }).to_string(),
+                        // trace_token is required since eventbus#63; the gateway forwards it.
+                        serde_json::json!({ "traceToken": "header.payload.signature", "traceId": TRACE_ID }).to_string(),
                     ))
                     .expect("request"),
             )

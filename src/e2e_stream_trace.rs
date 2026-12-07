@@ -15,9 +15,10 @@
 //     `oauth.Session` servers — on a real TCP port, recording the `trace_id` of
 //     each request they decoded.
 //
-// What is stood in for: eventbus and oauth themselves. Both routes are NoAuth,
-// so no token is minted, and the gateway→backend hop is plaintext h2c
-// (`Resolver::plaintext_backends`).
+// What is stood in for: eventbus and oauth themselves, and the kernel, whose
+// key signs the user token SubscribeTrace takes (an AnyUser route since
+// eventbus#63; BrokerSession is NoAuth). The gateway→backend hop is plaintext
+// h2c (`Resolver::plaintext_backends`).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -39,12 +40,14 @@ use gateway_model::types::services::eventbus::eventbus::trace_session_server::{
 };
 use gateway_model::types::services::oauth::oauth as oauth_pb;
 use gateway_model::types::sys::tokenrequest::{TokenMintRequest, TokenMintResponse, X509MintRequest};
-use gateway_model::types::sys::trace::trace::{TraceEvent, TraceRequest};
+use gateway_model::types::services::eventbus::eventbus::WatchTraceRequest;
+use gateway_model::types::sys::trace::trace::TraceEvent;
 use gateway_model::types::sys::x509::x509::X509CertChain;
 use gateway_servicemanager::SpiffeServerCertVerifier;
 use gateway_x509::x509::{ImmutableCertChain, X509KeyUsage};
 use oauth_pb::session_server::{Session, SessionServer};
 
+use crate::auth::tests::{any_user_header, jwk_for};
 use crate::auth::GatewayAuth;
 use crate::health::{HealthWatcher, ServiceEndpoint};
 use crate::mint::KernelMinter;
@@ -55,6 +58,9 @@ use crate::rest_translation::{self, RestState};
 const TRUST_DOMAIN: &str = "stream-trace-e2e.test";
 const TRACE_ID: &str = "paJayzqos0_8ZJp_FJp3rg";
 /// `SessionRequest.session_id`: 32 random bytes, hex-encoded.
+/// `WatchTraceRequest.trace_token`: a compact JWS's shape. The gateway forwards
+/// it as it is (eventbus verifies it), so it need not verify here.
+const TRACE_TOKEN: &str = "header.payload.signature";
 const SESSION_ID: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
 
 // ── the backends ────────────────────────────────────────────────────────────
@@ -74,7 +80,7 @@ impl TraceSession for StandIn {
 
     async fn subscribe_trace(
         &self,
-        request: tonic::Request<TraceRequest>,
+        request: tonic::Request<WatchTraceRequest>,
     ) -> Result<tonic::Response<Self::SubscribeTraceStream>, tonic::Status> {
         let trace_id = request.into_inner().trace_id;
         self.subscribe_trace.lock().expect("seen").push(trace_id.clone());
@@ -130,8 +136,9 @@ fn unused_verifier() -> Arc<SpiffeServerCertVerifier> {
 }
 
 /// Serves both stand-ins on one real port, and returns a proxy whose endpoint
-/// table sends `eventbus` and `oauth` there.
-async fn spawn_backends(backend: Arc<StandIn>) -> Arc<ProxyState> {
+/// table sends `eventbus` and `oauth` there, and a user's `authorization` for
+/// eventbus, signed by a key the proxy's JWK cache holds.
+async fn spawn_backends(backend: Arc<StandIn>) -> (Arc<ProxyState>, String) {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind backend");
     let addr = listener.local_addr().expect("backend addr");
@@ -151,17 +158,19 @@ async fn spawn_backends(backend: Arc<StandIn>) -> Arc<ProxyState> {
     let mut endpoints = HashMap::new();
     endpoints.insert("eventbus".to_string(), vec![endpoint.clone()]);
     endpoints.insert("oauth".to_string(), vec![endpoint]);
-    Arc::new(ProxyState {
+    let kernel = keys::generate_ed25519_key().expect("kernel key");
+    let user = any_user_header(&kernel, "eventbus");
+    let proxy = Arc::new(ProxyState {
         resolver: Arc::new(Resolver::plaintext_backends(
             HealthWatcher::seeded(endpoints),
             unused_verifier(),
         )),
-        // Both routes are NoAuth: the JWK cache is empty.
-        auth: Arc::new(GatewayAuth::new(Arc::new(JwkCache::seeded(vec![])), false)),
+        auth: Arc::new(GatewayAuth::new(Arc::new(JwkCache::seeded(vec![jwk_for(&kernel)])), false)),
         trace_publisher: Arc::new(|_| {}),
         trace_round: Box::new(Default::default),
         sessions: Default::default(),
-    })
+    });
+    (proxy, user)
 }
 
 /// The REST router, in front of the proxy. Neither route is a gateway.Mint
@@ -212,7 +221,7 @@ pub(crate) async fn serve(app: axum::Router) -> std::net::SocketAddr {
 #[tokio::test]
 async fn the_grpc_proxy_carries_the_trace_id_on_a_server_stream() {
     let backend = Arc::new(StandIn::default());
-    let proxy = spawn_backends(backend.clone()).await;
+    let (proxy, user) = spawn_backends(backend.clone()).await;
     let addr = serve(axum::Router::new().fallback(axum::routing::any(
         move |req: axum::http::Request<axum::body::Body>| {
             let proxy = proxy.clone();
@@ -227,9 +236,16 @@ async fn the_grpc_proxy_carries_the_trace_id_on_a_server_stream() {
         .await
         .expect("connect to gateway");
     let mut events = TraceSessionClient::new(channel)
-        .subscribe_trace(TraceRequest {
-            trace_id: TRACE_ID.to_string(),
-            ..Default::default()
+        .subscribe_trace({
+            let mut request = tonic::Request::new(WatchTraceRequest {
+                trace_token: TRACE_TOKEN.to_string(),
+                trace_id: TRACE_ID.to_string(),
+                ..Default::default()
+            });
+            request
+                .metadata_mut()
+                .insert("authorization", user.parse().expect("metadata"));
+            request
         })
         .await
         .expect("SubscribeTrace must reach eventbus through the gateway")
@@ -254,14 +270,16 @@ async fn the_grpc_proxy_carries_the_trace_id_on_a_server_stream() {
 #[tokio::test]
 async fn rest_server_streaming_translation_carries_the_trace_id_to_the_backend() {
     let backend = Arc::new(StandIn::default());
-    let router = rest_router(spawn_backends(backend.clone()).await);
+    let (proxy, user) = spawn_backends(backend.clone()).await;
+    let router = rest_router(proxy);
 
     let response = router
         .oneshot(
             axum::http::Request::post("/eventbus/TraceSession/SubscribeTrace")
                 .header(axum::http::header::CONTENT_TYPE, "application/json")
+                .header(axum::http::header::AUTHORIZATION, user)
                 .body(axum::body::Body::from(
-                    serde_json::json!({"traceId": TRACE_ID}).to_string(),
+                    serde_json::json!({"traceToken": TRACE_TOKEN, "traceId": TRACE_ID}).to_string(),
                 ))
                 .expect("request"),
         )
@@ -298,7 +316,7 @@ async fn rest_server_streaming_translation_carries_the_trace_id_to_the_backend()
 #[tokio::test]
 async fn websocket_stream_translation_carries_the_trace_id_to_the_backend() {
     let backend = Arc::new(StandIn::default());
-    let addr = serve(rest_router(spawn_backends(backend.clone()).await)).await;
+    let addr = serve(rest_router(spawn_backends(backend.clone()).await.0)).await;
 
     let (mut ws, _) =
         tokio_tungstenite::connect_async(format!("ws://{addr}/oauth/Session/BrokerSession"))
