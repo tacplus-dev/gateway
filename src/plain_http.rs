@@ -77,10 +77,9 @@ fn redirect_to_https(req: &Request<Body>) -> Response<Body> {
         .unwrap_or("");
     // Strip any port the client sent: the https target is 443, never whatever
     // port the plaintext request arrived on.
-    let host = host.split(':').next().unwrap_or("");
-    if host.is_empty() {
+    let Some(host) = without_port(host) else {
         return status_only(StatusCode::BAD_REQUEST);
-    }
+    };
 
     let path_and_query = req
         .uri()
@@ -98,6 +97,27 @@ fn redirect_to_https(req: &Request<Body>) -> Response<Body> {
         // A Host header with control characters in it.
         Err(_) => status_only(StatusCode::BAD_REQUEST),
     }
+}
+
+/// The host of a Host header (or URI authority) without its port, or None
+/// when there is no usable host. A bracketed IPv6 literal is kept whole, its
+/// brackets included (#106), and must be an IPv6 address followed by nothing
+/// or a numeric port; an unbracketed host with more than one colon is an IPv6
+/// address without its brackets, which is not a host.
+fn without_port(authority: &str) -> Option<&str> {
+    if let Some(inner) = authority.strip_prefix('[') {
+        let end = inner.find(']')?;
+        inner[..end].parse::<std::net::Ipv6Addr>().ok()?;
+        let port = &inner[end + 1..];
+        if !port.is_empty() && !port.strip_prefix(':')?.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        return Some(&authority[..end + 2]);
+    }
+    if authority.matches(':').count() > 1 {
+        return None;
+    }
+    authority.split(':').next().filter(|host| !host.is_empty())
 }
 
 fn status_only(status: StatusCode) -> Response<Body> {
@@ -219,6 +239,56 @@ mod tests {
             response.headers().get(header::LOCATION).unwrap(),
             "https://console.example.com/x"
         );
+    }
+
+    fn get_with_host(uri: &str, host: &str) -> Request<Body> {
+        Request::builder()
+            .method("GET")
+            .uri(uri)
+            .header(header::HOST, host)
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    /// A bracketed IPv6 literal is one host: only the port after its `]` is
+    /// dropped (#106), from the Host header or an absolute-form target.
+    #[tokio::test]
+    async fn redirect_keeps_a_bracketed_ipv6_host_whole() {
+        let plain = PlainHttp;
+        for (uri, host) in [
+            ("/x", "[2001:db8::1]:80"),
+            ("/x", "[2001:db8::1]"),
+            ("http://[2001:db8::1]:80/x", "[2001:db8::1]:80"),
+        ] {
+            let response = plain.handle(get_with_host(uri, host)).await;
+            assert_eq!(response.status(), StatusCode::MOVED_PERMANENTLY, "{uri} with Host {host}");
+            assert_eq!(
+                response.headers().get(header::LOCATION).unwrap(),
+                "https://[2001:db8::1]/x",
+                "{uri} with Host {host}"
+            );
+        }
+    }
+
+    /// A Host that is not a name, an IPv4 or a bracketed IPv6 literal, each
+    /// with an optional port, has no target to redirect to: an unbracketed
+    /// IPv6 is not a host, and neither is a bracket that is not an IPv6 one.
+    #[tokio::test]
+    async fn malformed_ipv6_hosts_are_400() {
+        let plain = PlainHttp;
+        for host in [
+            "2001:db8::1",
+            "[2001:db8::1",
+            "[2001:db8::1]x",
+            "[2001:db8::1]:8a",
+            "[]",
+            "[console.example.com]:80",
+            "[2001:db8::1/x]",
+        ] {
+            let response = plain.handle(get_with_host("/x", host)).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "Host {host}");
+            assert!(response.headers().get(header::LOCATION).is_none(), "Host {host}");
+        }
     }
 
     /// Anything that is not GET or HEAD is 405. A 301 would silently turn a
