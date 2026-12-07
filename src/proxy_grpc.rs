@@ -1019,6 +1019,84 @@ pub fn is_grpc(req: &Request<Body>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A traced response body that publishes into `events`, over `inner`, as
+    /// a response with `headers` hands it over.
+    fn traced_body(
+        inner: Body,
+        headers: &http::HeaderMap,
+        events: &Arc<std::sync::Mutex<Vec<TraceEvent>>>,
+    ) -> TracedResponseBody {
+        let events = Arc::clone(events);
+        TracedResponseBody {
+            inner,
+            pending: Some(PendingResponseEvent {
+                hop: TraceHop {
+                    trace_id: "Jp7xiQADgGIzqqKs6SJV9g".into(),
+                    tid: "t7k2m9q4".into(),
+                    peer: "/tenants/acme/users/u7alice".into(),
+                    start: std::time::Instant::now(),
+                },
+                round: TraceRound::default(),
+                status: grpc_status(headers),
+                publish: Arc::new(move |e| events.lock().unwrap().push(e)),
+            }),
+        }
+    }
+
+    /// A body of one message, then trailers with `grpc-status: code`.
+    fn body_with_trailers(code: &str) -> Body {
+        let mut trailers = http::HeaderMap::new();
+        trailers.insert("grpc-status", code.parse().unwrap());
+        let frames: Vec<Result<Frame<bytes::Bytes>, std::convert::Infallible>> = vec![
+            Ok(Frame::data(bytes::Bytes::from_static(b"\0\0\0\0\0"))),
+            Ok(Frame::trailers(trailers)),
+        ];
+        Body::new(http_body_util::StreamBody::new(futures::stream::iter(frames)))
+    }
+
+    /// The response event is published once, when the body ends, with the
+    /// status its trailers carry, the backend's, and the hop's tid and peer.
+    #[tokio::test]
+    async fn a_traced_response_publishes_the_status_its_trailers_carry() {
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let body = traced_body(body_with_trailers("5"), &http::HeaderMap::new(), &events);
+        body.collect().await.expect("the body as it was");
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 1, "{events:?}");
+        let event = &events[0];
+        assert_eq!(event.kind, i32::from(TraceEventKind::ExternalResponse));
+        assert_eq!(event.status, tonic::Code::NotFound as i32);
+        assert!(!event.error.is_empty());
+        assert_eq!((event.tid.as_str(), event.peer.as_str()), ("t7k2m9q4", "/tenants/acme/users/u7alice"));
+        assert!(event.round.as_ref().is_some_and(|r| r.timestamp_ms > 0));
+
+        // OK: no error.
+        let ok = Arc::new(std::sync::Mutex::new(Vec::new()));
+        traced_body(body_with_trailers("0"), &http::HeaderMap::new(), &ok)
+            .collect()
+            .await
+            .expect("body");
+        let ok = ok.lock().unwrap();
+        assert_eq!((ok[0].status, ok[0].error.as_str()), (0, ""));
+    }
+
+    /// A trailers-only response's status is its headers'; a body dropped
+    /// before its end (the client went away) is CANCELLED, published once.
+    #[tokio::test]
+    async fn a_trailers_only_or_abandoned_response_says_so() {
+        let mut headers = http::HeaderMap::new();
+        headers.insert("grpc-status", "7".parse().unwrap());
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        traced_body(Body::empty(), &headers, &events).collect().await.expect("body");
+        assert_eq!(events.lock().unwrap()[0].status, tonic::Code::PermissionDenied as i32);
+
+        let abandoned = Arc::new(std::sync::Mutex::new(Vec::new()));
+        drop(traced_body(body_with_trailers("0"), &http::HeaderMap::new(), &abandoned));
+        let abandoned = abandoned.lock().unwrap();
+        assert_eq!(abandoned.len(), 1);
+        assert_eq!(abandoned[0].status, tonic::Code::Cancelled as i32);
+    }
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
