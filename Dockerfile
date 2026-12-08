@@ -1,7 +1,8 @@
 # Gateway Release Image
-# Builds the gateway for each platform of the image, from the commit and the
-# code `tacplus build` generated (target/generated-sources/model: the fleet's
-# route table when the fleet builder builds it), onto a minimal runtime image.
+# Layers the gateway, as the gates built it for each platform of the image from
+# the commit and the code `tacplus build` generated (target/generated-sources/model:
+# the fleet's route table when the fleet builder builds it), onto a minimal
+# runtime image.
 # The webapp, the fleet's contributed modules and the clients are installed
 # from disk (not embedded in the binary).
 #
@@ -36,20 +37,6 @@ ADD --chmod=0755 --checksum=sha256:${LAUNCHER_SHA256_amd64} \
     https://github.com/tacplus-dev/launcher/releases/download/${LAUNCHER_VERSION}/launcher-linux-amd64 /launcher-amd64
 ADD --chmod=0755 --checksum=sha256:${LAUNCHER_SHA256_arm64} \
     https://github.com/tacplus-dev/launcher/releases/download/${LAUNCHER_VERSION}/launcher-linux-arm64 /launcher-arm64
-
-# The binary, built for each platform of the image in the build image tacplus.lock
-# pins (multi-arch, Debian 13.8 like the base below): the gates build for their
-# runner's machine alone, so a binary of theirs cannot ship (#75, looper#287).
-# The generated crates are the gates' (`tacplus build`), as the image's other
-# inputs beside the commit are. `just gates` checks this FROM is tacplus.lock's
-# build_image: move them together.
-FROM ghcr.io/tacplus-dev/tacplus/build:20261207-5728ae2@sha256:52a39440d2ab043326e77e579bd623ef765e71e4b305ee308136f28de3f5c859 AS build
-WORKDIR /src
-COPY Cargo.toml Cargo.lock ./
-COPY src src
-COPY dist dist
-COPY target/generated-sources target/generated-sources
-RUN cargo build --release --locked
 
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 
@@ -90,7 +77,11 @@ RUN printf 'deb [check-valid-until=no] http://snapshot.debian.org/archive/%s/202
 
 COPY --from=ghcr.io/grpc-ecosystem/grpc-health-probe:v0.4.63@sha256:1d6cc5716f1c80cbcf97d5bc7eef3cd5bd4c7a7b942c0dc4f533dea70dcb5173 \
      --chmod=0755 /ko-app/grpc-health-probe /usr/local/bin/grpc_health_probe
-COPY --from=build /src/target/release/gateway /usr/local/bin/gateway
+# This platform's binary (static musl): the gates cross-build one for each
+# platform the release builds (linux/amd64 and linux/arm64, one buildx build),
+# to bin/gateway-linux-<arch> (justfile: release-binaries; #75, looper#287).
+ARG TARGETARCH
+COPY bin/gateway-linux-${TARGETARCH} /usr/local/bin/gateway
 
 # The fleet's merged webapp, served from disk via WEB_ROOT (not embedded in the
 # binary): the gateway's own at its root, each contributed module under
@@ -110,7 +101,6 @@ COPY clients/ /opt/tacplus/clients/
 # The launcher (its stage above) is PID 1. Its health probe is plaintext
 # (launcher v0.1.0): the gateway's plaintext grpc.health.v1 port is the
 # chassis's health_probe_port (8444), not its TLS listener (8443).
-ARG TARGETARCH
 COPY --from=launcher /launcher-${TARGETARCH} /usr/local/bin/launcher
 ENV LAUNCH_CMD="gateway" HEALTH_PORT=8444
 # The gateway needs no root: it binds 8443 and 8080 and only reads from disk.

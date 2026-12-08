@@ -20,9 +20,9 @@ verify:
 # code lives only in target/, so generation touching any file git sees is a
 # failure), then build and test the gateway and webapp-login, and build the
 # console against the fleet's merged protos (FLEET_COMMIT), and leave what the
-# image COPYs beside the commit (release-context). The release build is the
-# one the image's build stage runs, and the only build that trips main.rs's
-# compile_error! should dev-bypass ever be on.
+# image COPYs beside the commit (release-context, then release-binaries, the
+# binary for each platform of the image). The release builds are the only ones
+# that trip main.rs's compile_error! should dev-bypass ever be on.
 gates:
   #!/usr/bin/env bash
   set -euo pipefail
@@ -35,16 +35,25 @@ gates:
     grep -qF -e "$want" <<<"$stage" || { echo "Dockerfile: the release stage's apt step must hold '$want' (#38, #75)" >&2; exit 1; }
   done
   # The image is built of the commit and what the gates build, for each of its
-  # platforms (looper#287, #75): the binary in a stage on the build image
-  # tacplus.lock pins (move both together), the launcher by release and sha256,
-  # never a binary beside the Dockerfile. The launcher's probe is plaintext:
-  # HEALTH_PORT is the chassis's plaintext health port, not the TLS 8443.
-  pin="$(awk '$1 == "build_image:" { print $2 }' tacplus.lock)"
-  grep -qxF "FROM $pin AS build" Dockerfile || { echo "Dockerfile: the gateway's build stage must be 'FROM $pin AS build', tacplus.lock's build_image (#75)" >&2; exit 1; }
-  for want in 'COPY --from=build /src/target/release/gateway' 'ADD --chmod=0755 --checksum=sha256:${LAUNCHER_SHA256_amd64}' 'ADD --chmod=0755 --checksum=sha256:${LAUNCHER_SHA256_arm64}' 'COPY --from=launcher /launcher-${TARGETARCH}' 'HEALTH_PORT=8444'; do
+  # platforms (looper#287, #75): the binary the gates cross-build for each
+  # (release-binaries), copied by TARGETARCH, the launcher by release and
+  # sha256, never a binary built for one machine (target/release, a bin/ path
+  # without ${TARGETARCH}). The launcher's probe is plaintext: HEALTH_PORT is
+  # the chassis's plaintext health port, not the TLS 8443.
+  for want in 'COPY bin/gateway-linux-${TARGETARCH} /usr/local/bin/gateway' 'ADD --chmod=0755 --checksum=sha256:${LAUNCHER_SHA256_amd64}' 'ADD --chmod=0755 --checksum=sha256:${LAUNCHER_SHA256_arm64}' 'COPY --from=launcher /launcher-${TARGETARCH}' 'HEALTH_PORT=8444'; do
     grep -qF -e "$want" Dockerfile || { echo "Dockerfile: must hold '$want' (#75)" >&2; exit 1; }
   done
-  if grep -vF -e '--from=' Dockerfile | grep -E '^COPY .*(target/release|launcher-linux)'; then echo "Dockerfile: copies a binary from beside it, built for one machine (#75)" >&2; exit 1; fi
+  copies="$(awk '/^[[:space:]]*#/ { next } { l = l $0 } /\\[[:space:]]*$/ { sub(/\\[[:space:]]*$/, " ", l); next } { print l; l = "" }' Dockerfile | grep -E '^(COPY|ADD) ' | grep -vF -e '--from=' || true)"
+  while read -r ins args; do
+    read -ra w <<<"$args"
+    ((${#w[@]} > 1)) || continue
+    for a in "${w[@]:0:${#w[@]}-1}"; do
+      [[ "$a" != --* && "$a" != *://* ]] || continue
+      if [[ "$a" == *target/release* || "$a" == *launcher-linux* || ( "$a" =~ ^(\./)?bin/ && "$a" != *'${TARGETARCH}'* ) ]]; then
+        echo "Dockerfile: $ins $a copies a binary from beside it, built for one machine (#75)" >&2; exit 1
+      fi
+    done
+  done <<<"$copies"
   before="$(git status --porcelain)"
   {{TACPLUS}} build --tag latest
   if [[ "$(git status --porcelain)" != "$before" ]]; then
@@ -73,6 +82,7 @@ gates:
   (cd webapp && npm run build) > "$log" 2>&1 || { cat "$log"; echo "webapp: $(grep -c 'error TS' "$log") type error(s), the first: $(grep -m1 'error TS' "$log")" >&2; exit 1; }
   cat "$log"
   "{{just_executable()}}" release-context
+  "{{just_executable()}}" release-binaries
 
 # What the image COPYs beside the commit, as the gates leave it for a release's
 # publish (looper#287, #75): the console they built as webapp-dist/, and a
@@ -89,6 +99,23 @@ release-context:
     [[ -n "$(ls -A "$d")" ]] || echo "Nothing staged: this image's $d/ is empty (just release-context)." > "$d/README"
   done
   echo "release-context: webapp-dist/ ($(find webapp-dist -type f | wc -l) files), web-dist/ ($(find web-dist -type f | wc -l)), clients/ ($(find clients -type f | wc -l))"
+
+# The binary the image ships, one per platform it is built for: the release
+# pipeline builds linux/amd64 and linux/arm64 in one `docker buildx build` from
+# what the gates built (looper#287, #75), so the gates cross-build both (static
+# musl, with cargo-zigbuild and zig, which tacplus.lock's build image carries;
+# the flags of the fleet gateway's `rust:` client recipe, tacplus#195) and put
+# each where the Dockerfile COPYs it by TARGETARCH: bin/gateway-linux-<arch>,
+# untracked.
+release-binaries:
+  #!/usr/bin/env bash
+  set -euo pipefail
+  mkdir -p bin
+  for pair in amd64=x86_64-unknown-linux-musl arm64=aarch64-unknown-linux-musl; do
+    arch="${pair%%=*}" triple="${pair#*=}"
+    cargo zigbuild --release --locked --target "$triple"
+    cp "target/$triple/release/gateway" "bin/gateway-linux-$arch"
+  done
 
 # The rotation fixture (tests/rotation, #68): tacplus' ViewerService generated
 # as a Rust server (built as rotation-fixture-server, a workspace of its own)
@@ -111,7 +138,7 @@ rotation-fixture:
   cp ../../../rotation_client.mjs .
 
 clean:
-  rm -rf target
+  rm -rf target bin
 
 # Stage a built customer web app (its vite dist/) as web-dist/, which the image
 # serves from /opt/tacplus/web, e.g. `just stage-web ../web/dist`.
@@ -133,8 +160,8 @@ webapp fleet_proto:
 # The release image, as the fleet builder builds it (see Dockerfile): twice,
 # from scratch, at the last commit's SOURCE_DATE_EPOCH with rewritten
 # timestamps, failing unless both digests are the same. Needs the Dockerfile's
-# inputs beside it: the generated code and webapp-dist/, web-dist/ and clients/
-# (`just gates` leaves them).
+# inputs beside it: bin/gateway-linux-<arch> and webapp-dist/, web-dist/ and
+# clients/ (`just gates` leaves them).
 image:
   #!/usr/bin/env bash
   set -euo pipefail

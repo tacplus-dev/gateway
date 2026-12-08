@@ -39,3 +39,6 @@ Thumbs.db
 # The web console's client proto keeps the clients/ convention; only the
 # downloadable binaries directory above is build output.
 !webapp/proto/clients/
+
+# The gates' per-platform release binaries the image copies (justfile: release-binaries)
+/bin/

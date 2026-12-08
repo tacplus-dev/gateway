@@ -1,3 +1,5 @@
+# The image copies the gates' outputs: bin/gateway-linux-<arch> (justfile:
+# release-binaries), webapp-dist/, web-dist/ and clients/; the build tree stays
+# out of the context.
 target/
-!target/generated-sources/model
 .git/

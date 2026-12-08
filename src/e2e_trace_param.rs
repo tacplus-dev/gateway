@@ -108,6 +108,13 @@ impl Auth for AuthStandIn {
         Err(unused())
     }
 
+    async fn authorize_sign_in_domain(
+        &self,
+        _: tonic::Request<oauth_pb::AuthorizeSignInDomainRequest>,
+    ) -> Result<tonic::Response<oauth_pb::AuthorizeSignInDomainResponse>, tonic::Status> {
+        Err(unused())
+    }
+
     async fn mint_callback_tokens(
         &self,
         _: tonic::Request<oauth_pb::CallbackRequest>,
