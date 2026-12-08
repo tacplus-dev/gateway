@@ -22,6 +22,16 @@ pub struct ServiceEndpoint {
     pub port: i32,
 }
 
+impl ServiceEndpoint {
+    fn authority(&self) -> String {
+        if self.host.parse::<std::net::Ipv6Addr>().is_ok() {
+            format!("[{}]:{}", self.host, self.port)
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
+}
+
 /// HealthWatcher watches ServiceHealthState.instances from kernel via
 /// WatchInstances streaming RPC and maintains an in-memory map of healthy
 /// endpoints grouped by service_id and by SPIFFE path.
@@ -101,12 +111,7 @@ impl HealthWatcher {
     pub fn get_endpoints(&self, service_id: &str) -> Vec<String> {
         let map = self.services.read().unwrap();
         map.get(service_id)
-            .map(|endpoints| {
-                endpoints
-                    .iter()
-                    .map(|ep| format!("{}:{}", ep.host, ep.port))
-                    .collect()
-            })
+            .map(|endpoints| endpoints.iter().map(ServiceEndpoint::authority).collect())
             .unwrap_or_default()
     }
 
@@ -116,12 +121,7 @@ impl HealthWatcher {
     pub fn get_endpoints_by_spiffe_path(&self, path: &str) -> Vec<String> {
         let map = self.spiffe_services.read().unwrap();
         map.get(path)
-            .map(|endpoints| {
-                endpoints
-                    .iter()
-                    .map(|ep| format!("{}:{}", ep.host, ep.port))
-                    .collect()
-            })
+            .map(|endpoints| endpoints.iter().map(ServiceEndpoint::authority).collect())
             .unwrap_or_default()
     }
 
