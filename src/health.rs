@@ -314,6 +314,20 @@ mod tests {
     use gateway_model::types::sys::healthreport::healthreport::{InstanceStatus, ServiceInstanceHealth};
     use gateway_model::types::sys::host::host::Host;
 
+    #[test]
+    fn ipv6_health_endpoint_is_a_valid_authority() {
+        let endpoints = vec![
+            ServiceEndpoint { host: "2001:db8::1".into(), port: 8443 },
+            ServiceEndpoint { host: "127.0.0.1".into(), port: 8443 },
+            ServiceEndpoint { host: "backend.example".into(), port: 8443 },
+        ];
+        let watcher = HealthWatcher::seeded(HashMap::from([("service".to_string(), endpoints.clone())]))
+            .with_spiffe_path("service", endpoints);
+        let expected = vec!["[2001:db8::1]:8443", "127.0.0.1:8443", "backend.example:8443"];
+        assert_eq!(watcher.get_endpoints("service"), expected);
+        assert_eq!(watcher.get_endpoints_by_spiffe_path("service"), expected);
+    }
+
     fn instance(service_id: &str, spiffe_id: &str, host: &str) -> ServiceInstanceHealth {
         ServiceInstanceHealth {
             service_id: service_id.to_string(),
