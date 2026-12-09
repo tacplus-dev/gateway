@@ -20,8 +20,10 @@ import {
 } from '../model/types/services/kernel/services/index.js';
 import {
   AuthorizeRequestSchema,
+  AuthorizeSignInDomainRequestSchema,
   CallbackRequestSchema,
   LogoutRequestSchema,
+  SignInDomainResult,
 } from '../model/types/services/oauth/services/index.js';
 import { TraceRequestSchema } from '../model/types/sys/trace/index.js';
 
@@ -54,6 +56,14 @@ const auth: LoginAuth = {
   },
   async revokeSession(postLogoutRedirectUrl) {
     await authClient.revokeSession(create(LogoutRequestSchema, { postLogoutRedirectUrl }));
+  },
+  // The Custom choice: CONTINUE is the company IdP's URL, NOT_REGISTERED null;
+  // any other answer is an error, never taken for either.
+  async authorizeSignInDomain(domain, callbackUrl) {
+    const resp = await authClient.authorizeSignInDomain(create(AuthorizeSignInDomainRequestSchema, { domain, callbackUrl }));
+    if (resp.result === SignInDomainResult.CONTINUE && resp.redirectUrl) return resp.redirectUrl;
+    if (resp.result === SignInDomainResult.NOT_REGISTERED) return null;
+    throw new Error(`The company sign-in lookup answered no result (${resp.result}).`);
   },
 };
 

@@ -9,8 +9,8 @@ import { registerHooks } from 'node:module';
 import { afterEach, beforeEach, test } from 'node:test';
 import { Window } from 'happy-dom';
 import type { Brand } from '../src/page.ts';
-import type { AccountSignIn, Identity, Membership, Provider, ProviderState, SignIn, SignedInWith } from '../src/flow.ts';
-const { ConfirmNeeded, StepUpNeeded } = await import('../src/flow.ts');
+import type { AccountSignIn, Identity, LoginAuth, Membership, Provider, ProviderState, SessionTokens, SignIn, SignedInWith } from '../src/flow.ts';
+const { ConfirmNeeded, StepUpNeeded, SignIn: RealSignIn } = await import('../src/flow.ts');
 
 // page.ts imports './flow.js', as its consumers' bundlers resolve it; node
 // finds the .ts source.
@@ -50,6 +50,9 @@ class Redirect {
 
 const stub = (redirect: Redirect, me: Identity | null = null, held: SignedInWith[] = []) => ({
   providers: async () => [GOOGLE, APPLE],
+  startProviders: async () => [GOOGLE, APPLE],
+  canUseCompany: () => false,
+  cancelCompany: () => {},
   current: async () => me,
   start: (i: number) => redirect.begin(i),
   startAdding: (i: number) => redirect.begin(i),
@@ -278,4 +281,213 @@ test('without an account manager the page offers no account screens', async () =
   const c = await mount(stub(new Redirect(), ME));
   for (const kind of ['unlink', 'everywhere', 'delete']) assert.equal(buttons(c, kind).length, 0, kind);
   assert.doesNotMatch(c.innerHTML, /Linked accounts/);
+});
+
+// The signed-out page over the real SignIn and a fake oauth: what it offers,
+// and Custom's screens. Where the browser is sent is recorded, never followed.
+
+/** oauth.Auth with the providers it lists and the domains it has registered. */
+class FakeOauth {
+  asked: string[] = [];
+  sent: string[] = [];
+  /** A lookup the test settles, when set: the next one waits on it. */
+  hold: { resolve: (v: string | null) => void; reject: (e: Error) => void } | null = null;
+  holding = false;
+  readonly providers: Provider[];
+  readonly registered: Record<string, string>;
+  readonly lookup: boolean;
+  constructor(providers: Provider[], registered: Record<string, string>, lookup = true) {
+    this.providers = providers;
+    this.registered = registered;
+    this.lookup = lookup;
+  }
+  auth(): LoginAuth {
+    const auth: LoginAuth = {
+      listProviders: async () => this.providers,
+      authorize: async (i) => `https://idp${i}.example/authorize`,
+      mintCallbackTokens: async () => { throw new Error('no callback in these tests'); },
+      revokeSession: async () => {},
+    };
+    if (this.lookup) {
+      auth.authorizeSignInDomain = (domain) => {
+        this.asked.push(domain);
+        if (this.holding) return new Promise((resolve, reject) => { this.hold = { resolve, reject }; });
+        return Promise.resolve(this.registered[domain] ?? null);
+      };
+    }
+    return auth;
+  }
+}
+
+const signedOut: SessionTokens = {
+  getRefreshToken: () => null, setRefreshToken: () => {}, clear: () => {}, setTenantNamespace: () => {}, provider: () => undefined,
+};
+
+const MICROSOFT: Provider = { name: 'Microsoft', providerIndex: 2 };
+const ACME_IDP = 'https://login.acme.example/oauth2/authorize?client_id=c';
+
+const mountOauth = async (oauth: FakeOauth) => {
+  (win.location as unknown as { assign: (u: string) => void }).assign = (u) => oauth.sent.push(u);
+  return mount(new RealSignIn(oauth.auth(), signedOut, 'https://app.example.com/'));
+};
+
+const typeDomain = async (c: HTMLElement, domain: string) => {
+  const input = c.querySelector<HTMLInputElement>('[data-tp="domain"]');
+  assert.ok(input, 'the domain field');
+  input.value = domain;
+  buttons(c, 'lookup')[0].click();
+  await settled();
+};
+
+test('signed out, the page offers exactly Apple, Google, Microsoft and Custom', async () => {
+  const oauth = new FakeOauth([GOOGLE, { name: 'Okta (Acme)', providerIndex: 5 }, APPLE, MICROSOFT, { name: 'Google (Acme)', providerIndex: 6 }], {});
+  const c = await mountOauth(oauth);
+  assert.deepEqual(labels(c, 'p'), ['Continue with Google', 'Continue with Apple', 'Continue with Microsoft']);
+  assert.equal(buttons(c, 'custom').length, 1);
+  assert.equal(c.querySelectorAll('button').length, 4, 'nothing else to click');
+  assert.equal(c.querySelectorAll('input').length, 0, 'no field until Custom');
+});
+
+test('a fleet without a provider kind offers the ones it has, and Custom', async () => {
+  const c = await mountOauth(new FakeOauth([MICROSOFT], {}));
+  assert.deepEqual(labels(c, 'p'), ['Continue with Microsoft']);
+  assert.equal(buttons(c, 'custom').length, 1);
+
+  const none = await mountOauth(new FakeOauth([], {}));
+  assert.deepEqual(labels(none, 'p'), []);
+  assert.equal(buttons(none, 'custom').length, 1, 'Custom alone still signs in');
+});
+
+test('an app without the domain lookup offers no Custom', async () => {
+  const c = await mountOauth(new FakeOauth([GOOGLE], {}, false));
+  assert.deepEqual(labels(c, 'p'), ['Continue with Google']);
+  assert.equal(buttons(c, 'custom').length, 0);
+  const none = await mountOauth(new FakeOauth([], {}, false));
+  assert.match(none.textContent ?? '', /No sign-in provider is configured/);
+});
+
+test('Custom asks a domain, labelled, never an email', async () => {
+  const c = await mountOauth(new FakeOauth([GOOGLE], {}));
+  buttons(c, 'custom')[0].click();
+  await settled();
+  const inputs = [...c.querySelectorAll<HTMLInputElement>('input')];
+  assert.equal(inputs.length, 1);
+  assert.equal(inputs[0].type, 'text');
+  assert.notEqual(inputs[0].getAttribute('autocomplete'), 'email');
+  assert.equal(c.querySelector(`label[for="${inputs[0].id}"]`)?.textContent, 'Your company\'s domain');
+  assert.equal(inputs[0].getAttribute('aria-describedby'), c.querySelector('[data-tp="error"]')?.id);
+  assert.equal(win.document.activeElement, inputs[0], 'the field has the focus');
+  assert.doesNotMatch(c.textContent ?? '', /e-?mail/i);
+});
+
+test('a registered domain shows the IdP host, and only continue redirects', async () => {
+  const oauth = new FakeOauth([GOOGLE], { 'acme.example': ACME_IDP });
+  const c = await mountOauth(oauth);
+  buttons(c, 'custom')[0].click();
+  await settled();
+  await typeDomain(c, 'Acme.Example');
+  assert.deepEqual(oauth.asked, ['acme.example']);
+  assert.equal(c.querySelector('[data-tp="idp-host"]')?.textContent, 'login.acme.example');
+  assert.deepEqual(labels(c, 'company-continue'), ['Continue to login.acme.example']);
+  assert.deepEqual(oauth.sent, [], 'the host is shown before any redirect');
+
+  buttons(c, 'company-continue')[0].click();
+  await settled();
+  assert.deepEqual(oauth.sent, [ACME_IDP]);
+  assert.deepEqual(labels(c, 'company-continue'), ['Signing in with login.acme.example…']);
+  assert.deepEqual(disabled(c, 'company-continue'), [true]);
+});
+
+test('the lookup in flight says so and takes no second submit', async () => {
+  const oauth = new FakeOauth([GOOGLE], { 'acme.example': ACME_IDP });
+  oauth.holding = true;
+  const c = await mountOauth(oauth);
+  buttons(c, 'custom')[0].click();
+  await settled();
+  await typeDomain(c, 'acme.example');
+  assert.deepEqual(labels(c, 'lookup'), ['Looking up your company…']);
+  assert.deepEqual(disabled(c, 'lookup'), [true]);
+  c.querySelector<HTMLFormElement>('[data-tp="domain-form"]')?.requestSubmit();
+  assert.deepEqual(oauth.asked, ['acme.example']);
+  oauth.hold?.resolve(ACME_IDP);
+  await settled();
+  assert.equal(c.querySelector('[data-tp="idp-host"]')?.textContent, 'login.acme.example');
+});
+
+test('an unregistered domain says so, redirects nowhere, and another can be tried', async () => {
+  const oauth = new FakeOauth([GOOGLE], { 'acme.example': ACME_IDP });
+  const c = await mountOauth(oauth);
+  buttons(c, 'custom')[0].click();
+  await settled();
+  await typeDomain(c, 'other.example');
+  assert.equal(error(c), 'other.example: your company isn\'t registered. Check the domain, or try another.');
+  assert.equal(c.querySelector('[data-tp="domain"]')?.getAttribute('aria-invalid'), 'true');
+  assert.equal(c.querySelector<HTMLInputElement>('[data-tp="domain"]')?.value, 'other.example', 'kept to correct');
+  assert.deepEqual(disabled(c, 'lookup'), [false]);
+  assert.deepEqual(oauth.sent, []);
+
+  await typeDomain(c, 'acme.example');
+  assert.deepEqual(oauth.asked, ['other.example', 'acme.example']);
+  assert.equal(c.querySelector('[data-tp="idp-host"]')?.textContent, 'login.acme.example');
+  assert.deepEqual(oauth.sent, []);
+});
+
+test('an empty or invalid domain is refused on the page, without a lookup', async () => {
+  const oauth = new FakeOauth([GOOGLE], { 'acme.example': ACME_IDP });
+  const c = await mountOauth(oauth);
+  buttons(c, 'custom')[0].click();
+  await settled();
+  for (const [typed, why] of [['', /Enter your company's domain/], ['p@acme.example', /not an email address/], ['acme', /is not a domain/]] as const) {
+    await typeDomain(c, typed);
+    assert.match(error(c), why, typed);
+  }
+  assert.deepEqual(oauth.asked, []);
+  assert.deepEqual(oauth.sent, []);
+});
+
+test('a lookup that fails shows why, not "not registered"', async () => {
+  const oauth = new FakeOauth([GOOGLE], {});
+  oauth.holding = true;
+  const c = await mountOauth(oauth);
+  buttons(c, 'custom')[0].click();
+  await settled();
+  await typeDomain(c, 'acme.example');
+  oauth.hold?.reject(new Error('too many sign-in lookups for this domain, try again in a minute'));
+  await settled();
+  assert.equal(error(c), 'too many sign-in lookups for this domain, try again in a minute');
+  assert.deepEqual(labels(c, 'lookup'), ['Continue']);
+  assert.deepEqual(disabled(c, 'lookup'), [false]);
+  assert.deepEqual(oauth.sent, []);
+});
+
+test('another domain from the host screen, and back to the start', async () => {
+  const oauth = new FakeOauth([GOOGLE, APPLE], { 'acme.example': ACME_IDP });
+  const c = await mountOauth(oauth);
+  buttons(c, 'custom')[0].click();
+  await settled();
+  await typeDomain(c, 'acme.example');
+  buttons(c, 'other-domain')[0].click();
+  await settled();
+  assert.equal(c.querySelector<HTMLInputElement>('[data-tp="domain"]')?.value, 'acme.example');
+  buttons(c, 'back')[0].click();
+  await settled();
+  assert.deepEqual(labels(c, 'p'), ['Continue with Google', 'Continue with Apple']);
+  assert.equal(buttons(c, 'custom').length, 1);
+  assert.deepEqual(oauth.sent, []);
+});
+
+test('a lookup answered after Back changes nothing and leaves nothing to continue to', async () => {
+  const oauth = new FakeOauth([GOOGLE], { 'acme.example': ACME_IDP });
+  oauth.holding = true;
+  const c = await mountOauth(oauth);
+  buttons(c, 'custom')[0].click();
+  await settled();
+  await typeDomain(c, 'acme.example');
+  buttons(c, 'back')[0].click();
+  await settled();
+  oauth.hold?.resolve(ACME_IDP);
+  await settled();
+  assert.deepEqual(labels(c, 'p'), ['Continue with Google']);
+  assert.equal(c.querySelector('[data-tp="idp-host"]'), null);
+  assert.deepEqual(oauth.sent, []);
 });

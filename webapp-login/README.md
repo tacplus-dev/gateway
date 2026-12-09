@@ -7,6 +7,16 @@ Sign-in for a tacplus fleet's web app, as a library. Two layers:
   own generated W2S clients (`LoginAuth` over `oauth.Auth`, `SessionTokens` over the
   generated `MintTokenProvider`). The library imports no generated package, so every app's
   model stays its own.
+- Signed out (#19): the page offers Apple, Google and Microsoft (`startProviders()`: the first
+  provider of each kind ListProviders lists, matched by name; a kind the fleet lacks is left
+  out) and Custom, and never asks for an email. Custom is offered when the consumer's
+  `LoginAuth` has `authorizeSignInDomain` (over `oauth.Auth.AuthorizeSignInDomain`): the person
+  types their company's domain, `lookUpCompany` refuses what is not a domain on the page
+  (`InvalidDomain`, no call), oauth looks it up, and a registered one's IdP host (the redirect
+  URL's authority, https only) is shown with "Continue to <host>" before
+  `continueWithCompany()` sends the browser there; an unregistered one is
+  `CompanyNotRegistered`, "<domain>: your company isn't registered", and the field stays to try
+  another. A failed lookup (oauth's rate limit, say) shows its own error.
 - Tenants: a session credential's proofs vouch for tenants (an org sign-in the fleet routed
   vouches for the org and `people`, a personal one for `people`). `SignIn` keeps the tenant
   access tokens are minted for across refreshes and reloads, starting with the sign-in's first

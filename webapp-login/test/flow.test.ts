@@ -6,7 +6,7 @@
 // with PERMISSION_DENIED, as kernel does (the step-up).
 import assert from 'node:assert/strict';
 import { beforeEach, test } from 'node:test';
-import { ConfirmNeeded, SignIn, StepUpNeeded, identityFromToken, providerStates, signedInWith, vouchedTenants, type LoginAuth, type SessionTokens } from '../src/flow.ts';
+import { CompanyNotRegistered, ConfirmNeeded, InvalidDomain, SignIn, StepUpNeeded, identityFromToken, normalizeDomain, providerKind, startProviders, providerStates, signedInWith, vouchedTenants, type LoginAuth, type SessionTokens } from '../src/flow.ts';
 
 const ALPHA = '/tenants/alpha';
 const PEOPLE = '/tenants/people';
@@ -408,4 +408,130 @@ test('a payload that is not UTF-8 is refused as one that is not JSON', () => {
     assert.deepEqual(signedInWith(token), []);
     assert.deepEqual(vouchedTenants(token), []);
   }
+});
+
+// The signed-out page's choices and Custom, against a fake oauth that records
+// what it is asked and where the browser is sent.
+
+test('the start page offers the first Apple, Google and Microsoft provider, in ListProviders\' order', () => {
+  const listed = [
+    { name: 'Google', providerIndex: 0 },
+    { name: 'Okta (Acme)', providerIndex: 1 },
+    { name: 'Sign in with Apple', providerIndex: 2 },
+    { name: 'Microsoft', providerIndex: 3 },
+    { name: 'Google Workspace (Acme)', providerIndex: 4 },
+  ];
+  assert.deepEqual(startProviders(listed).map((p) => p.providerIndex), [0, 2, 3]);
+  assert.deepEqual(listed.map((p) => providerKind(p.name)), ['google', null, 'apple', 'microsoft', 'google']);
+});
+
+test('a fleet without one of the three offers the ones it has', () => {
+  assert.deepEqual(startProviders([{ name: 'Apple', providerIndex: 0 }, { name: 'GitHub', providerIndex: 1 }]),
+    [{ name: 'Apple', providerIndex: 0 }]);
+  assert.deepEqual(startProviders([]), []);
+});
+
+test('a domain is trimmed, lower-cased and put in its ASCII form', () => {
+  assert.equal(normalizeDomain('  Example.COM. '), 'example.com');
+  assert.equal(normalizeDomain('corp.acme.co.uk'), 'corp.acme.co.uk');
+  assert.equal(normalizeDomain('bücher.example'), 'xn--bcher-kva.example');
+});
+
+test('what is not a domain is refused', () => {
+  for (const bad of ['', '   ', 'p@example.com', 'example', 'https://example.com/login', 'example.com:443',
+    'example.com/path', '10.0.0.1', '-bad.example', 'bad-.example', 'a..example', 'ex ample.com',
+    `${'a'.repeat(64)}.example`, `${'a.'.repeat(127)}example`]) {
+    assert.throws(() => normalizeDomain(bad), InvalidDomain, JSON.stringify(bad));
+  }
+  assert.throws(() => normalizeDomain('p@example.com'), /not an email address/);
+});
+
+/** oauth's AuthorizeSignInDomain as a table of registered domains. */
+class FakeDomains {
+  readonly asked: Array<[string, string]> = [];
+  readonly sent: string[] = [];
+  private readonly registered: Record<string, string>;
+  private readonly failure?: Error;
+  constructor(registered: Record<string, string>, failure?: Error) {
+    this.registered = registered;
+    this.failure = failure;
+  }
+  auth(): LoginAuth {
+    return {
+      ...authReturning(credential(PEOPLE), PEOPLE),
+      authorizeSignInDomain: async (domain, callbackUrl) => {
+        this.asked.push([domain, callbackUrl]);
+        if (this.failure) throw this.failure;
+        return this.registered[domain] ?? null;
+      },
+    };
+  }
+  signIn(): SignIn {
+    (globalThis as Record<string, unknown>).window = { location: { pathname: '/', assign: (u: string) => this.sent.push(u) } };
+    return new SignIn(this.auth(), new FakeTokens(local), 'https://fleet.example/');
+  }
+}
+
+const ACME_IDP = 'https://login.acme.example:8443/oauth2/authorize?client_id=c&state=s';
+
+test('a registered domain answers its IdP host, and the browser goes nowhere until continue', async () => {
+  const fake = new FakeDomains({ 'acme.example': ACME_IDP });
+  const signIn = fake.signIn();
+  assert.equal(signIn.canUseCompany(), true);
+  const company = await signIn.lookUpCompany(' ACME.example ');
+  assert.deepEqual(company, { domain: 'acme.example', host: 'login.acme.example:8443', redirectUrl: ACME_IDP });
+  assert.deepEqual(fake.asked, [['acme.example', 'https://fleet.example/']]);
+  assert.deepEqual(fake.sent, [], 'the lookup itself never redirects');
+  await signIn.continueWithCompany();
+  assert.deepEqual(fake.sent, [ACME_IDP]);
+});
+
+test('an unregistered domain is refused with #19\'s words, and nothing can be continued to', async () => {
+  const fake = new FakeDomains({ 'acme.example': ACME_IDP });
+  const signIn = fake.signIn();
+  await signIn.lookUpCompany('acme.example');
+  await assert.rejects(signIn.lookUpCompany('other.example'), (err: unknown) =>
+    err instanceof CompanyNotRegistered && err.domain === 'other.example' && /your company isn't registered/.test(err.message));
+  // The earlier lookup is dropped with the new one: continue goes nowhere.
+  await assert.rejects(signIn.continueWithCompany(), /enter your company's domain first/);
+  assert.deepEqual(fake.sent, []);
+});
+
+test('an invalid domain is refused before any call', async () => {
+  const fake = new FakeDomains({ 'acme.example': ACME_IDP });
+  const signIn = fake.signIn();
+  for (const bad of ['', 'p@acme.example', 'acme']) await assert.rejects(signIn.lookUpCompany(bad), InvalidDomain);
+  assert.deepEqual(fake.asked, []);
+  assert.deepEqual(fake.sent, []);
+});
+
+test('a failed lookup is the caller\'s error, not "not registered"', async () => {
+  const limited = Object.assign(new Error('too many sign-in lookups for this domain, try again in a minute'), { code: 8 });
+  const signIn = new FakeDomains({}, limited).signIn();
+  await assert.rejects(signIn.lookUpCompany('acme.example'), (err: unknown) => err === limited);
+});
+
+test('an answer that is not an https URL is not followed', async () => {
+  for (const url of ['http://login.acme.example/authorize', 'javascript:alert(1)', 'not a url']) {
+    const fake = new FakeDomains({ 'acme.example': url });
+    const signIn = fake.signIn();
+    await assert.rejects(signIn.lookUpCompany('acme.example'), /not https|not a URL/, url);
+    await assert.rejects(signIn.continueWithCompany());
+    assert.deepEqual(fake.sent, [], url);
+  }
+});
+
+test('cancelling a looked-up company leaves nothing to continue to', async () => {
+  const fake = new FakeDomains({ 'acme.example': ACME_IDP });
+  const signIn = fake.signIn();
+  await signIn.lookUpCompany('acme.example');
+  signIn.cancelCompany();
+  await assert.rejects(signIn.continueWithCompany());
+  assert.deepEqual(fake.sent, []);
+});
+
+test('an app whose oauth client has no domain lookup offers no Custom choice', async () => {
+  const signIn = new SignIn(authReturning(credential(PEOPLE), PEOPLE), new FakeTokens(local), 'https://fleet.example/');
+  assert.equal(signIn.canUseCompany(), false);
+  await assert.rejects(signIn.lookUpCompany('acme.example'));
 });

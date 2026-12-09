@@ -2,9 +2,10 @@
 
 TACPLUS := env_var_or_default("TACPLUS_BIN", "tacplus")
 # The fleet whose merged protos (build/proto) the gates build the console
-# against: tacplus-dev/fleet-seatrials, at its relock to 2.6 (fleet-seatrials#1).
+# against: tacplus-dev/fleet-seatrials, at its relock on kernel 82fc650, whose
+# oauth.proto carries Auth.AuthorizeSignInDomain (oauth#15), the page's Custom (#19).
 FLEET_REPO := "https://github.com/tacplus-dev/fleet-seatrials.git"
-FLEET_COMMIT := "4730899829a799ac107970ba511a0177c25d6492"
+FLEET_COMMIT := "d3fabb43464995d00490e0d4f63fec565ae9b082"
 
 default: generate
 

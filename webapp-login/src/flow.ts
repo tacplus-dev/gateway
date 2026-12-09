@@ -26,6 +26,13 @@
 // live proof vouches for is refused PERMISSION_DENIED: the step-up, signing in
 // with that tenant's identity provider.
 //
+// Signed out, the page offers Apple, Google and Microsoft (the fleet's own
+// providers of each kind ListProviders has) and Custom: the person types
+// their company's domain, oauth looks it up in its records only
+// (AuthorizeSignInDomain), and a registered one's IdP host is shown before the
+// browser is sent there; an unregistered one says so and lets them try
+// another. The page never asks for an email.
+//
 // The account is the person's, not the session's (an AccountManager over
 // kernel.UserMint, each call presenting the session credential): the sign-ins
 // linked to them and their tenant memberships (GetLinkedAccounts), removing a
@@ -46,6 +53,10 @@ export interface LoginAuth {
   /** Exchanges the provider's return for the session's tokens. */
   mintCallbackTokens(code: string, state: string): Promise<CallbackTokens>;
   revokeSession(postLogoutRedirectUrl: string): Promise<void>;
+  /** The Custom choice (oauth.Auth.AuthorizeSignInDomain): the company IdP's
+   * URL to send the browser to when the domain is registered, null when it is
+   * not. Without it the page offers no Custom choice. */
+  authorizeSignInDomain?(domain: string, callbackUrl: string): Promise<string | null>;
 }
 
 /** What a provider's return mints (oauth.CallbackResponse). */
@@ -147,6 +158,78 @@ export class StepUpNeeded extends Error {
     super(message);
     this.tenant = tenant;
   }
+}
+
+/** A domain the page refuses before asking anyone: not a domain name. */
+export class InvalidDomain extends Error {}
+
+/** oauth has no company registered for the domain: the person may try another. */
+export class CompanyNotRegistered extends Error {
+  readonly domain: string;
+  constructor(domain: string) {
+    super(`${domain}: your company isn't registered. Check the domain, or try another.`);
+    this.domain = domain;
+  }
+}
+
+/** A registered company's sign-in, waiting for the person to continue to it. */
+export interface CompanySignIn {
+  /** The domain as looked up. */
+  domain: string;
+  /** The IdP's host, from the redirect URL's authority: shown before redirecting. */
+  host: string;
+  redirectUrl: string;
+}
+
+/** The domain a person typed, as the lookup takes it: trimmed, lower case,
+ * without a trailing dot, an internationalized name in its ASCII (punycode)
+ * form. Throws InvalidDomain for anything that is not a domain name with at
+ * least two labels: an email address, a URL, an IP address, an empty field. */
+export function normalizeDomain(input: string): string {
+  const typed = input.trim().toLowerCase().replace(/\.$/, '');
+  if (typed === '') throw new InvalidDomain('Enter your company\'s domain, like example.com.');
+  if (typed.includes('@')) throw new InvalidDomain('Enter only your company\'s domain, like example.com, not an email address.');
+  let domain = '';
+  // A scheme, port, path, query or space is more than a domain; what is left the
+  // URL parser turns into its ASCII form, refusing what no host can be.
+  if (!/[\s/\\:?#%]/.test(typed)) {
+    try {
+      domain = new URL(`https://${typed}/`).hostname;
+    } catch {
+      domain = '';
+    }
+  }
+  const labels = domain.split('.');
+  const ok = domain.length > 0 && domain.length <= 253 && labels.length >= 2
+    && labels.every((l) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(l))
+    && !/^[0-9]+$/.test(labels[labels.length - 1]);
+  if (!ok) throw new InvalidDomain(`${input.trim()} is not a domain. Enter your company's domain, like example.com.`);
+  return domain;
+}
+
+/** The provider kinds the signed-out page offers beside Custom. */
+export const START_KINDS = ['apple', 'google', 'microsoft'] as const;
+export type StartKind = (typeof START_KINDS)[number];
+
+/** A provider's kind by its configured name ("Google", "Sign in with Apple"),
+ * as providerIcon matches its mark; null for any other provider. */
+export function providerKind(name: string): StartKind | null {
+  const n = name.toLowerCase();
+  return START_KINDS.find((k) => n.includes(k)) ?? null;
+}
+
+/** The providers the signed-out page offers: of `providers` (ListProviders',
+ * in its order, the fleet's own first), the first of each kind Apple, Google
+ * and Microsoft, in ListProviders' order. A kind the fleet does not have is
+ * left out; any other provider is not offered there. */
+export function startProviders(providers: Provider[]): Provider[] {
+  const seen = new Set<StartKind>();
+  return providers.filter((p) => {
+    const kind = providerKind(p.name);
+    if (!kind || seen.has(kind)) return false;
+    seen.add(kind);
+    return true;
+  });
 }
 
 /** One sign-in the session holds, as the credential's proofs record it. */
@@ -377,9 +460,59 @@ export class SignIn {
     return this.auth.listProviders();
   }
 
+  /** The providers the signed-out page offers beside Custom: Apple, Google and
+   * Microsoft, those the fleet has. */
+  async startProviders(): Promise<Provider[]> {
+    return startProviders(await this.providers());
+  }
+
   /** Sends the browser to the provider. Does not return on success. */
   async start(providerIndex: number): Promise<void> {
     window.location.assign(await this.auth.authorize(providerIndex, this.callbackUrl));
+  }
+
+  /** The registered company the person looked up last, until they continue to
+   * it or look up another. */
+  private company: CompanySignIn | null = null;
+
+  /** Whether this app offers the Custom choice (a company's own IdP by domain). */
+  canUseCompany(): boolean {
+    return this.auth.authorizeSignInDomain !== undefined;
+  }
+
+  /** Custom's lookup: the domain the person typed, checked here first (an
+   * InvalidDomain makes no call), then looked up by oauth. A registered one is
+   * returned, its IdP host to show, and kept for continueWithCompany; an
+   * unregistered one throws CompanyNotRegistered. Never redirects. */
+  async lookUpCompany(input: string): Promise<CompanySignIn> {
+    this.company = null;
+    if (!this.auth.authorizeSignInDomain) throw new Error('This app does not offer sign-in with a company domain.');
+    const domain = normalizeDomain(input);
+    const redirectUrl = await this.auth.authorizeSignInDomain(domain, this.callbackUrl);
+    if (redirectUrl === null) throw new CompanyNotRegistered(domain);
+    let url: URL;
+    try {
+      url = new URL(redirectUrl);
+    } catch {
+      throw new Error(`The sign-in for ${domain} answered an address that is not a URL.`);
+    }
+    // oauth answers https only; anything else is not followed.
+    if (url.protocol !== 'https:' || url.host === '') throw new Error(`The sign-in for ${domain} answered an address that is not https.`);
+    this.company = { domain, host: url.host, redirectUrl };
+    return this.company;
+  }
+
+  /** Sends the browser to the company IdP the person looked up and was shown.
+   * Does not return on success. */
+  async continueWithCompany(): Promise<void> {
+    const company = this.company;
+    if (!company) throw new Error('No company sign-in is waiting: enter your company\'s domain first.');
+    window.location.assign(company.redirectUrl);
+  }
+
+  /** Drops a looked-up company the person chose not to continue to. */
+  cancelCompany(): void {
+    this.company = null;
   }
 
   /** Finishes the provider's return: stores the session and cleans the URL. */
