@@ -22,6 +22,16 @@ pub struct ServiceEndpoint {
     pub port: i32,
 }
 
+impl ServiceEndpoint {
+    fn authority(&self) -> String {
+        if self.host.parse::<std::net::Ipv6Addr>().is_ok() {
+            format!("[{}]:{}", self.host, self.port)
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
+}
+
 /// HealthWatcher watches ServiceHealthState.instances from kernel via
 /// WatchInstances streaming RPC and maintains an in-memory map of healthy
 /// endpoints grouped by service_id and by SPIFFE path.
@@ -101,12 +111,7 @@ impl HealthWatcher {
     pub fn get_endpoints(&self, service_id: &str) -> Vec<String> {
         let map = self.services.read().unwrap();
         map.get(service_id)
-            .map(|endpoints| {
-                endpoints
-                    .iter()
-                    .map(|ep| format!("{}:{}", ep.host, ep.port))
-                    .collect()
-            })
+            .map(|endpoints| endpoints.iter().map(ServiceEndpoint::authority).collect())
             .unwrap_or_default()
     }
 
@@ -116,12 +121,7 @@ impl HealthWatcher {
     pub fn get_endpoints_by_spiffe_path(&self, path: &str) -> Vec<String> {
         let map = self.spiffe_services.read().unwrap();
         map.get(path)
-            .map(|endpoints| {
-                endpoints
-                    .iter()
-                    .map(|ep| format!("{}:{}", ep.host, ep.port))
-                    .collect()
-            })
+            .map(|endpoints| endpoints.iter().map(ServiceEndpoint::authority).collect())
             .unwrap_or_default()
     }
 
@@ -313,6 +313,20 @@ mod tests {
     use super::*;
     use gateway_model::types::sys::healthreport::healthreport::{InstanceStatus, ServiceInstanceHealth};
     use gateway_model::types::sys::host::host::Host;
+
+    #[test]
+    fn ipv6_health_endpoint_is_a_valid_authority() {
+        let endpoints = vec![
+            ServiceEndpoint { host: "2001:db8::1".into(), port: 8443 },
+            ServiceEndpoint { host: "127.0.0.1".into(), port: 8443 },
+            ServiceEndpoint { host: "backend.example".into(), port: 8443 },
+        ];
+        let watcher = HealthWatcher::seeded(HashMap::from([("service".to_string(), endpoints.clone())]))
+            .with_spiffe_path("service", endpoints);
+        let expected = vec!["[2001:db8::1]:8443", "127.0.0.1:8443", "backend.example:8443"];
+        assert_eq!(watcher.get_endpoints("service"), expected);
+        assert_eq!(watcher.get_endpoints_by_spiffe_path("service"), expected);
+    }
 
     fn instance(service_id: &str, spiffe_id: &str, host: &str) -> ServiceInstanceHealth {
         ServiceInstanceHealth {
