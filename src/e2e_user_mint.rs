@@ -123,6 +123,13 @@ impl UserMint for KernelStandIn {
         Err(unused())
     }
 
+    async fn broker_personal_link(
+        &self,
+        _: tonic::Request<kernel_pb::BrokerPersonalLinkRequest>,
+    ) -> Result<tonic::Response<kernel_pb::BrokerPersonalLinkResponse>, tonic::Status> {
+        Err(unused())
+    }
+
     async fn get_linked_accounts(
         &self,
         _: tonic::Request<kernel_pb::GetLinkedAccountsRequest>,
