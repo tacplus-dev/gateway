@@ -17,6 +17,11 @@ Sign-in for a tacplus fleet's web app, as a library. Two layers:
   `continueWithCompany()` sends the browser there; an unregistered one is
   `CompanyNotRegistered`, "<domain>: your company isn't registered", and the field stays to try
   another. A failed lookup (oauth's rate limit, say) shows its own error.
+  On a private device, ticking "Remember my company on this device" before continuing saves
+  just the normalized domain in localStorage (`tp-login-company`), replacing any earlier one.
+  Leave the box unchecked on shared or public devices. The remembered company has its own
+  sign-in button that looks it up again and shows the current host before each redirect.
+  Forget removes the domain, as does ending the session.
 - Tenants: a session credential's proofs vouch for tenants (an org sign-in the fleet routed
   vouches for the org and `people`, a personal one for `people`). `SignIn` keeps the tenant
   access tokens are minted for across refreshes and reloads, starting with the sign-in's first

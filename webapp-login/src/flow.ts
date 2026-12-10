@@ -31,7 +31,8 @@
 // their company's domain, oauth looks it up in its records only
 // (AuthorizeSignInDomain), and a registered one's IdP host is shown before the
 // browser is sent there; an unregistered one says so and lets them try
-// another. The page never asks for an email.
+// another. The page never asks for an email. On a private device the person
+// can remember one domain. Its button looks it up again on every use.
 //
 // The account is the person's, not the session's (an AccountManager over
 // kernel.UserMint, each call presenting the session credential): the sign-ins
@@ -303,6 +304,9 @@ const ADDING_KEY = 'tp-login-adding';
 const STEP_UP_KEY = 'tp-login-step-up';
 /** The tenant the session's access tokens are minted for; kept across reloads. */
 const TENANT_KEY = 'tp-login-tenant';
+/** The company domain the person chose to remember on this device: the domain
+ * only, never its IdP's URL or host, which every use looks up again. */
+const COMPANY_KEY = 'tp-login-company';
 /** The gRPC status kernel refuses an unvouched tenant with, as W2SError.code carries it. */
 const PERMISSION_DENIED = 7;
 
@@ -474,10 +478,35 @@ export class SignIn {
   /** The registered company the person looked up last, until they continue to
    * it or look up another. */
   private company: CompanySignIn | null = null;
+  private companyLookup = 0;
 
   /** Whether this app offers the Custom choice (a company's own IdP by domain). */
   canUseCompany(): boolean {
     return this.auth.authorizeSignInDomain !== undefined;
+  }
+
+  /** The domain remembered on this device, if it is still a valid domain. */
+  rememberedCompany(): string | null {
+    const stored = localStorage.getItem(COMPANY_KEY);
+    if (stored === null) return null;
+    try {
+      return normalizeDomain(stored);
+    } catch {
+      this.forgetCompany();
+      return null;
+    }
+  }
+
+  /** Forgets the remembered company on this device. */
+  forgetCompany(): void {
+    localStorage.removeItem(COMPANY_KEY);
+  }
+
+  /** A remembered domain gets the same lookup and host confirmation as a typed one. */
+  async useRememberedCompany(): Promise<CompanySignIn> {
+    const domain = this.rememberedCompany();
+    if (!domain) throw new Error('No company is remembered on this device.');
+    return this.lookUpCompany(domain);
   }
 
   /** Custom's lookup: the domain the person typed, checked here first (an
@@ -485,7 +514,8 @@ export class SignIn {
    * returned, its IdP host to show, and kept for continueWithCompany; an
    * unregistered one throws CompanyNotRegistered. Never redirects. */
   async lookUpCompany(input: string): Promise<CompanySignIn> {
-    this.company = null;
+    this.cancelCompany();
+    const lookup = this.companyLookup;
     if (!this.auth.authorizeSignInDomain) throw new Error('This app does not offer sign-in with a company domain.');
     const domain = normalizeDomain(input);
     const redirectUrl = await this.auth.authorizeSignInDomain(domain, this.callbackUrl);
@@ -498,21 +528,25 @@ export class SignIn {
     }
     // oauth answers https only; anything else is not followed.
     if (url.protocol !== 'https:' || url.host === '') throw new Error(`The sign-in for ${domain} answered an address that is not https.`);
-    this.company = { domain, host: url.host, redirectUrl };
-    return this.company;
+    const company = { domain, host: url.host, redirectUrl };
+    // A late answer cannot replace the host the person is now looking at.
+    if (lookup === this.companyLookup) this.company = company;
+    return company;
   }
 
   /** Sends the browser to the company IdP the person looked up and was shown.
    * Does not return on success. */
-  async continueWithCompany(): Promise<void> {
+  async continueWithCompany(remember = false): Promise<void> {
     const company = this.company;
     if (!company) throw new Error('No company sign-in is waiting: enter your company\'s domain first.');
+    if (remember) localStorage.setItem(COMPANY_KEY, company.domain);
     window.location.assign(company.redirectUrl);
   }
 
   /** Drops a looked-up company the person chose not to continue to. */
   cancelCompany(): void {
     this.company = null;
+    this.companyLookup++;
   }
 
   /** Finishes the provider's return: stores the session and cleans the URL. */
@@ -584,6 +618,7 @@ export class SignIn {
   /** Forgets the session here. */
   private forget(): void {
     this.tokens.clear();
+    this.forgetCompany();
     localStorage.removeItem(TENANT_KEY);
     this.tokens.setTenantNamespace(null);
   }

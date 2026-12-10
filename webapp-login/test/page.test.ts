@@ -29,6 +29,7 @@ beforeEach(() => {
   g.document = win.document;
   g.window = win;
   g.history = win.history;
+  g.localStorage = win.localStorage;
 });
 afterEach(async () => {
   await win.happyDOM.close();
@@ -493,4 +494,110 @@ test('a lookup answered after Back changes nothing and leaves nothing to continu
   assert.deepEqual(labels(c, 'p'), ['Continue with Google']);
   assert.equal(c.querySelector('[data-tp="idp-host"]'), null);
   assert.deepEqual(oauth.sent, []);
+});
+
+const COMPANY_KEY = 'tp-login-company';
+
+test('the host screen remembers a company only when the person ticks the box and continues', async () => {
+  const oauth = new FakeOauth([GOOGLE], { 'example.com': ACME_IDP });
+  for (const remember of [false, true]) {
+    const c = await mountOauth(oauth);
+    buttons(c, 'custom')[0].click();
+    await typeDomain(c, 'example.com');
+    const box = c.querySelector<HTMLInputElement>('[data-tp="remember-company"]');
+    assert.ok(box, 'the remember checkbox');
+    assert.equal(box.type, 'checkbox');
+    assert.equal(box.checked, false);
+    assert.match(box.labels?.[0]?.textContent ?? '', /Remember my company on this device/);
+    assert.match(c.textContent ?? '', /shared or public device/i);
+    if (remember) box.click();
+    assert.equal(localStorage.length, 0);
+    buttons(c, 'company-continue')[0].click();
+    await settled();
+    assert.equal(localStorage.getItem(COMPANY_KEY), remember ? 'example.com' : null);
+  }
+});
+
+test('the remembered company has its own choice and Forget beside Custom', async () => {
+  localStorage.setItem(COMPANY_KEY, 'example.com');
+  const c = await mountOauth(new FakeOauth([GOOGLE], {}));
+  assert.deepEqual(labels(c, 'remembered-company'), ['Company sign-in: example.com']);
+  const icon = buttons(c, 'remembered-company')[0].querySelector('svg');
+  assert.ok(icon);
+  assert.equal(icon.outerHTML, buttons(c, 'custom')[0].querySelector('svg')?.outerHTML);
+  assert.deepEqual(labels(c, 'forget-company'), ['Forget']);
+  assert.equal(buttons(c, 'forget-company')[0].getAttribute('aria-label'), 'Forget example.com');
+
+  const without = await mountOauth(new FakeOauth([GOOGLE], {}, false));
+  assert.deepEqual(labels(without, 'p'), ['Continue with Google']);
+  assert.equal(buttons(without, 'remembered-company').length, 0);
+  assert.equal(buttons(without, 'forget-company').length, 0);
+});
+
+test('the remembered choice shows the fresh host and waits for Continue', async () => {
+  const oauth = new FakeOauth([GOOGLE], { 'example.com': ACME_IDP });
+  const c = await mountOauth(oauth);
+  buttons(c, 'custom')[0].click();
+  await typeDomain(c, 'example.com');
+  const box = c.querySelector<HTMLInputElement>('[data-tp="remember-company"]');
+  assert.ok(box);
+  box.click();
+  buttons(c, 'company-continue')[0].click();
+  await settled();
+
+  const next = 'https://new.idp.example/sign-in?state=fresh';
+  oauth.registered['example.com'] = next;
+  const back = await mountOauth(oauth);
+  buttons(back, 'remembered-company')[0].click();
+  await settled();
+  assert.deepEqual(oauth.asked, ['example.com', 'example.com']);
+  assert.equal(back.querySelector('[data-tp="idp-host"]')?.textContent, 'new.idp.example');
+  assert.deepEqual(oauth.sent, [ACME_IDP]);
+  buttons(back, 'company-continue')[0].click();
+  await settled();
+  assert.deepEqual(oauth.sent, [ACME_IDP, next]);
+});
+
+test('an unregistered remembered company stays in the field and on the device', async () => {
+  localStorage.setItem(COMPANY_KEY, 'example.com');
+  const oauth = new FakeOauth([GOOGLE], {});
+  const c = await mountOauth(oauth);
+  buttons(c, 'remembered-company')[0].click();
+  await settled();
+  assert.deepEqual(oauth.asked, ['example.com']);
+  assert.match(error(c), /your company isn't registered/);
+  assert.equal(c.querySelector<HTMLInputElement>('[data-tp="domain"]')?.value, 'example.com');
+  assert.equal(localStorage.getItem(COMPANY_KEY), 'example.com');
+  assert.deepEqual(oauth.sent, []);
+});
+
+test('Forget removes the remembered choice from the start page', async () => {
+  localStorage.setItem(COMPANY_KEY, 'example.com');
+  const c = await mountOauth(new FakeOauth([GOOGLE], {}));
+  buttons(c, 'forget-company')[0].click();
+  await settled();
+  assert.equal(localStorage.getItem(COMPANY_KEY), null);
+  assert.equal(buttons(c, 'remembered-company').length, 0);
+  assert.equal(buttons(c, 'forget-company').length, 0);
+  assert.deepEqual(labels(c, 'custom'), ['Company sign-in']);
+});
+
+test('a late remembered lookup leaves the next company ready to continue', async () => {
+  localStorage.setItem(COMPANY_KEY, 'example.com');
+  const oauth = new FakeOauth([GOOGLE], { 'other.example': ACME_IDP });
+  oauth.holding = true;
+  const c = await mountOauth(oauth);
+  buttons(c, 'remembered-company')[0].click();
+  await settled();
+  buttons(c, 'back')[0].click();
+  await settled();
+  oauth.holding = false;
+  buttons(c, 'custom')[0].click();
+  await typeDomain(c, 'other.example');
+  oauth.hold?.resolve('https://old.idp.example/login');
+  await settled();
+  assert.equal(c.querySelector('[data-tp="idp-host"]')?.textContent, 'login.acme.example');
+  buttons(c, 'company-continue')[0].click();
+  await settled();
+  assert.deepEqual(oauth.sent, [ACME_IDP]);
 });

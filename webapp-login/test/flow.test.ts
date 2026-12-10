@@ -14,6 +14,7 @@ const BETA = '/tenants/beta';
 
 class MemoryStorage {
   private readonly m = new Map<string, string>();
+  get length() { return this.m.size; }
   getItem(k: string) { return this.m.get(k) ?? null; }
   setItem(k: string, v: string) { this.m.set(k, v); }
   removeItem(k: string) { this.m.delete(k); }
@@ -534,4 +535,102 @@ test('an app whose oauth client has no domain lookup offers no Custom choice', a
   const signIn = new SignIn(authReturning(credential(PEOPLE), PEOPLE), new FakeTokens(local), 'https://fleet.example/');
   assert.equal(signIn.canUseCompany(), false);
   await assert.rejects(signIn.lookUpCompany('acme.example'));
+});
+
+const COMPANY_KEY = 'tp-login-company';
+
+test('continuing remembers the company only with consent', async () => {
+  const signIn = new FakeDomains({ 'example.com': ACME_IDP }).signIn();
+  await signIn.lookUpCompany('example.com');
+  assert.equal(local.length, 0);
+  await signIn.continueWithCompany();
+  assert.equal(local.length, 0);
+  await signIn.continueWithCompany(false);
+  assert.equal(local.length, 0);
+  await signIn.continueWithCompany(true);
+  assert.equal(local.getItem(COMPANY_KEY), 'example.com');
+});
+
+test('the only stored value is the normalized company domain', async () => {
+  const signIn = new FakeDomains({ 'example.com': ACME_IDP }).signIn();
+  await signIn.lookUpCompany(' Example.COM. ');
+  await signIn.continueWithCompany(true);
+  assert.equal(local.getItem(COMPANY_KEY), 'example.com');
+  assert.equal(local.length, 1, 'no other value holds the IdP host or URL');
+});
+
+test('reading the remembered company removes an invalid domain', () => {
+  const signIn = new FakeDomains({}).signIn();
+  local.setItem(COMPANY_KEY, ACME_IDP);
+  assert.equal(signIn.rememberedCompany(), null);
+  assert.equal(local.getItem(COMPANY_KEY), null);
+  local.setItem(COMPANY_KEY, 'example.com');
+  assert.equal(signIn.rememberedCompany(), 'example.com');
+});
+
+test('each use looks up the remembered domain with this page as the callback', async () => {
+  const registered = { 'example.com': ACME_IDP };
+  const fake = new FakeDomains(registered);
+  const signIn = fake.signIn();
+  await signIn.lookUpCompany('example.com');
+  await signIn.continueWithCompany(true);
+  const back = fake.signIn();
+  for (const host of ['idp.one.example', 'idp.two.example']) {
+    registered['example.com'] = `https://${host}/login`;
+    assert.equal((await back.useRememberedCompany()).host, host);
+  }
+  assert.deepEqual(fake.asked, Array(3).fill(['example.com', 'https://fleet.example/']));
+  assert.deepEqual(fake.sent, [ACME_IDP]);
+});
+
+test('forgetCompany removes the remembered domain', () => {
+  const signIn = new FakeDomains({}).signIn();
+  local.setItem(COMPANY_KEY, 'example.com');
+  signIn.forgetCompany();
+  assert.equal(local.getItem(COMPANY_KEY), null);
+  assert.equal(signIn.rememberedCompany(), null);
+});
+
+test('signing out forgets the company', async () => {
+  const { signIn } = await signedIn(credential(PEOPLE), PEOPLE);
+  local.setItem(COMPANY_KEY, 'example.com');
+  await signIn.signOut();
+  assert.equal(local.getItem(COMPANY_KEY), null);
+});
+
+test('signing out everywhere forgets the company', async () => {
+  const { signIn } = await signedInWithAccount(credential(PEOPLE), PEOPLE);
+  local.setItem(COMPANY_KEY, 'example.com');
+  await signIn.signOutEverywhere();
+  assert.equal(local.getItem(COMPANY_KEY), null);
+});
+
+test('deleting the account forgets the company on confirmation', async () => {
+  const { signIn } = await signedInWithAccount(credential(PEOPLE), PEOPLE);
+  local.setItem(COMPANY_KEY, 'example.com');
+  await assert.rejects(signIn.deleteAccount(false), ConfirmNeeded);
+  assert.equal(local.getItem(COMPANY_KEY), 'example.com');
+  await signIn.deleteAccount(true);
+  assert.equal(local.getItem(COMPANY_KEY), null);
+});
+
+test('signing out of one provider keeps the company until the last sign-in goes', async () => {
+  const { signIn } = await signedInWithProviders(credentialOf(['google', PEOPLE], ['apple', PEOPLE]), PEOPLE);
+  local.setItem(COMPANY_KEY, 'example.com');
+  await signIn.signOutOf('google');
+  assert.equal(local.getItem(COMPANY_KEY), 'example.com');
+  await signIn.signOutOf('apple');
+  assert.equal(local.getItem(COMPANY_KEY), null);
+});
+
+test('remembering another company replaces the first one', async () => {
+  const signIn = new FakeDomains({ 'one.example': ACME_IDP, 'two.example': ACME_IDP }).signIn();
+  await signIn.lookUpCompany('one.example');
+  await signIn.continueWithCompany(true);
+  await signIn.lookUpCompany('two.example');
+  await signIn.continueWithCompany(false);
+  assert.equal(local.getItem(COMPANY_KEY), 'one.example');
+  await signIn.continueWithCompany(true);
+  assert.equal(local.getItem(COMPANY_KEY), 'two.example');
+  assert.equal(local.length, 1);
 });

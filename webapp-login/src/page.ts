@@ -4,7 +4,7 @@
 // The sign-in page: one function that owns a container element and renders
 // the flow into it under the consumer's brand. A consumer that wants its own
 // markup uses SignIn (flow.ts) directly and never calls this.
-import { SignIn, ConfirmNeeded, StepUpNeeded, isCallback, type AccountSignIn, type CompanySignIn, type Identity, type Membership, type Provider } from './flow.js';
+import { SignIn, CompanyNotRegistered, ConfirmNeeded, StepUpNeeded, isCallback, type AccountSignIn, type CompanySignIn, type Identity, type Membership, type Provider } from './flow.js';
 import type { FleetApp } from './apps.js';
 
 export interface Brand {
@@ -65,6 +65,8 @@ const STYLE = `
 .tp-login button.tp-secondary { background: transparent; color: var(--tp-accent, #333); }
 .tp-login button.tp-provider { display: flex; align-items: center; justify-content: center; gap: 0.75rem;
   background: #fff; color: #1f1f1f; border-color: #747775; }
+.tp-login .tp-company-choice { display: flex; align-items: center; gap: 0.5rem; overflow-wrap: anywhere; }
+.tp-login .tp-company-choice .tp-secondary { width: auto; }
 .tp-login .tp-icon { display: inline-flex; width: 1.25rem; height: 1.25rem; flex: none; }
 .tp-login .tp-icon svg { width: 100%; height: 100%; }
 .tp-login ul.tp-signins { list-style: none; padding: 0; margin: 0; }
@@ -239,17 +241,28 @@ export function mountSignIn(container: HTMLElement, signIn: SignIn, brand: Brand
       render('<p>No sign-in provider is configured for this fleet.</p>');
       return;
     }
+    const remembered = custom ? signIn.rememberedCompany() : null;
     render(providerButtons(providers, brand.providerLabel ?? ((p: Provider) => `Continue with ${p.name}`), 'p')
       + (custom ? `<button class="tp-provider" data-tp="custom"><span class="tp-icon">${BUILDING}</span>Company sign-in</button>` : '')
+      + (remembered ? `<div class="tp-company-choice">
+        <button class="tp-provider" data-tp="remembered-company"><span class="tp-icon">${BUILDING}</span>Company sign-in: ${escape(remembered)}</button>
+        <button class="tp-secondary" data-tp="forget-company" aria-label="Forget ${escape(remembered)}">Forget</button></div>` : '')
       + errorLine);
     onProvider(providers, 'p', brand.providerPendingLabel ?? ((p: Provider) => `Signing in with ${p.name}…`), (i) => signIn.start(i));
     container.querySelector('[data-tp="custom"]')?.addEventListener('click', () => showCompany());
+    if (remembered) {
+      container.querySelector('[data-tp="remembered-company"]')?.addEventListener('click', () => showCompany(remembered, true));
+      container.querySelector('[data-tp="forget-company"]')?.addEventListener('click', () => {
+        signIn.forgetCompany();
+        run();
+      });
+    }
   };
 
   // Custom, first step: the company's domain, checked here, then looked up.
   // An unregistered or refused one stays in the field, with why, to correct or
   // replace; nothing redirects from this screen.
-  const showCompany = (typed = '') => {
+  const showCompany = (typed = '', useRemembered = false) => {
     signIn.cancelCompany();
     render(`<h2 id="tp-company-heading">Sign in with your company</h2>
       <form data-tp="domain-form" novalidate aria-labelledby="tp-company-heading">
@@ -273,25 +286,32 @@ export function mountSignIn(container: HTMLElement, signIn: SignIn, brand: Brand
     input.value = typed;
     input.focus();
     container.querySelector('[data-tp="back"]')?.addEventListener('click', run);
-    form.addEventListener('submit', (e) => {
-      e.preventDefault();
+    const lookUp = (remembered: boolean) => {
       if (lookup.disabled) return;
+      input.readOnly = remembered;
       lookup.disabled = true;
       lookup.textContent = 'Looking up your company…';
       say('');
       // An answer that comes after the person left this screen (Back) is dropped.
       const here = () => container.contains(form);
-      signIn.lookUpCompany(input.value).then((company) => {
+      const answer = remembered ? signIn.useRememberedCompany() : signIn.lookUpCompany(input.value);
+      answer.then((company) => {
         if (here()) showCompanyHost(company);
-        else signIn.cancelCompany();
       }, (err) => {
         if (!here()) return;
+        if (remembered && err instanceof CompanyNotRegistered) input.value = err.domain;
+        input.readOnly = false;
         lookup.disabled = false;
         lookup.textContent = 'Continue';
         say(message(err));
         input.focus();
       });
+    };
+    form.addEventListener('submit', (e) => {
+      e.preventDefault();
+      lookUp(false);
     });
+    if (useRemembered) lookUp(true);
   };
 
   // Custom, second step: where the person is about to sign in, before the
@@ -299,10 +319,13 @@ export function mountSignIn(container: HTMLElement, signIn: SignIn, brand: Brand
   const showCompanyHost = (company: CompanySignIn) => {
     render(`<h2 id="tp-company-heading">Sign in with your company</h2>
       <p>${escape(company.domain)} signs in at <strong data-tp="idp-host">${escape(company.host)}</strong>.</p>
+      <label><input type="checkbox" data-tp="remember-company" aria-describedby="tp-remember-hint"> Remember my company on this device</label>
+      <p id="tp-remember-hint">Leave this unchecked on a shared or public device.</p>
       <button data-tp="company-continue">Continue to ${escape(company.host)}</button>
       ${errorLine}
       <button class="tp-secondary" data-tp="other-domain">Use another domain</button>`);
     const go = container.querySelector<HTMLButtonElement>('[data-tp="company-continue"]');
+    const remember = container.querySelector<HTMLInputElement>('[data-tp="remember-company"]');
     const error = container.querySelector<HTMLElement>('[data-tp="error"]');
     container.querySelector('[data-tp="other-domain"]')?.addEventListener('click', () => showCompany(company.domain));
     if (!go) return;
@@ -311,7 +334,7 @@ export function mountSignIn(container: HTMLElement, signIn: SignIn, brand: Brand
       go.disabled = true;
       go.textContent = `Signing in with ${company.host}…`;
       if (error) error.textContent = '';
-      signIn.continueWithCompany().catch((err) => {
+      signIn.continueWithCompany(remember?.checked).catch((err) => {
         go.disabled = false;
         go.textContent = `Continue to ${company.host}`;
         if (error) error.textContent = message(err);
@@ -367,6 +390,7 @@ export function mountSignIn(container: HTMLElement, signIn: SignIn, brand: Brand
 
   const run = () => {
     (async () => {
+      signIn.cancelCompany();
       render('<p>Loading…</p>');
       if (isCallback(window.location.search)) await signIn.complete(window.location.search);
       const me = await signIn.current();
