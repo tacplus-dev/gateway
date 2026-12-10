@@ -2198,6 +2198,33 @@ mod tests {
         );
     }
 
+    /// kernel#26 K3 refuses `UserMint.MergePeople` and `BrokerPersonalLink` with a
+    /// status message starting with a kernel.proto `PersonalLinkRefusal` name and
+    /// `": "`. The sign-in page reads that stable reason (gateway#19 G4), so the
+    /// REST translation hands the browser the message byte for byte.
+    #[tokio::test]
+    async fn a_personal_link_refusal_keeps_its_reason_prefix() {
+        for (code, message) in [
+            (
+                7,
+                "PERSONAL_LINK_REFUSAL_ANCHOR_PROOF_STALE: sign in again with your existing personal account",
+            ),
+            (
+                9,
+                "PERSONAL_LINK_REFUSAL_COMPANY_BORN_PERSON: a person created without a personal link needs a proven merge",
+            ),
+        ] {
+            let mut trailers = http::HeaderMap::new();
+            trailers.insert("grpc-status", http::HeaderValue::from(code));
+            trailers.insert("grpc-message", http::HeaderValue::from_static(message));
+            let response = grpc_error_response_from_headers(&trailers).expect("an error");
+            assert_eq!(response.headers()["grpc-status"], trailers["grpc-status"]);
+            let body: serde_json::Value =
+                serde_json::from_str(&body_text(response).await).expect("a JSON body");
+            assert_eq!(body, serde_json::json!({"error": message, "code": code}));
+        }
+    }
+
     /// A failure with no gRPC status (the backend unreachable, a malformed
     /// reply) has no code to carry, and its body stays the plain error.
     #[tokio::test]
