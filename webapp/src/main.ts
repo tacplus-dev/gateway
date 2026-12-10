@@ -8,12 +8,13 @@
 // hands them to the library through its small interfaces; the library itself
 // imports no generated code.
 import { create } from '@bufbuild/protobuf';
-import { ConfirmNeeded, SignIn, attachTrace, fleetApps, mountSignIn, traceFromLocation, type AccountManager, type AccountMerger, type BindingView, type LoginAuth, type ProofRevoker } from '@tacplus-dev/webapp-login';
+import { ConfirmNeeded, SignIn, attachTrace, fleetApps, mountSignIn, personalLinkRefusal, traceFromLocation, type AccountManager, type AccountMerger, type BindingView, type LoginAuth, type ProofRevoker } from '@tacplus-dev/webapp-login';
 import { MintTokenProvider, ServiceManager, W2SError } from '../model/w2sm/index.js';
 import {
   DeleteAccountRequestSchema,
   DeleteIdentityLinkRequestSchema,
   GetLinkedAccountsRequestSchema,
+  MergeCredentialsRequestSchema,
   MergePeopleRequestSchema,
   RevokeCredentialProofRequestSchema,
   RevokeSessionsRequestSchema,
@@ -113,8 +114,11 @@ const auth: LoginAuth = {
   },
 };
 
-// kernel.UserMint.MergePeople, as the library's AccountMerger. FAILED_PRECONDITION
-// is kernel's warning path: the added sign-in belongs to an existing account.
+// kernel.UserMint.MergePeople and MergeCredentials, as the library's AccountMerger.
+// FAILED_PRECONDITION is kernel's warning path (the added sign-in belongs to an
+// existing account) unless its message starts with a PersonalLinkRefusal name
+// (kernel#26 K3), which reaches the library as it came. MergeCredentials joins
+// one person's credentials: the re-sign-in K3 asks for, before the merge's retry.
 const merger: AccountMerger = {
   async mergePeople(current, added, confirm) {
     try {
@@ -123,12 +127,18 @@ const merger: AccountMerger = {
       }));
       return resp.credential?.base64 ?? '';
     } catch (e) {
-      if (e instanceof W2SError && e.code === FAILED_PRECONDITION) {
+      if (e instanceof W2SError && e.code === FAILED_PRECONDITION && personalLinkRefusal(e.message) === null) {
         throw new ConfirmNeeded('That sign-in already belongs to another account. '
           + 'Merging moves that account, and everything in it, into this one.');
       }
       throw e;
     }
+  },
+  async mergeCredentials(credentials) {
+    const resp = await userMint.mergeCredentials(create(MergeCredentialsRequestSchema, { credentials }));
+    const credential = resp.credential?.base64 ?? '';
+    if (!credential) throw new Error('MergeCredentials returned no session credential.');
+    return credential;
   },
 };
 

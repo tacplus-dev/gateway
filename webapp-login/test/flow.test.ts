@@ -814,3 +814,212 @@ test('an already bound company signs in directly and forgets the transaction', a
   assert.equal(tokens.getRefreshToken(), session.refreshToken);
   assert.equal(sessionStorage.length, 0);
 });
+
+const STALE = 'PERSONAL_LINK_REFUSAL_ANCHOR_PROOF_STALE';
+const NO_PROOF = 'PERSONAL_LINK_REFUSAL_NO_PERSONAL_PROOF';
+const REAUTH_KEY = 'tp-login-reauth';
+const stale = { code: 7, message: `${STALE}: sign in again with your existing personal account` };
+
+test('each personal link refusal has its own message, whatever follows the prefix', () => {
+  assert.equal(new Set(flow.PERSONAL_LINK_REFUSALS).size, 12);
+  for (const name of flow.PERSONAL_LINK_REFUSALS) {
+    const message = `${name}: anything: another detail`;
+    assert.equal(flow.personalLinkRefusal(message), name);
+    for (const err of [new Error(message), { message }]) {
+      const refusal = flow.refusalOf(err);
+      assert.ok(refusal instanceof flow.SignInRefused);
+      assert.equal(refusal.reason, name);
+      assert.equal(refusal.message, flow.REFUSAL_MESSAGES[name]);
+    }
+  }
+});
+
+test('only an exact reason followed by colon and space is a personal link refusal', () => {
+  for (const message of ['PERSONAL_LINK_REFUSAL_SOMETHING_NEW: x', 'PERSONAL_LINK_REFUSAL_UNSPECIFIED: x',
+    'sign in again with your existing personal account', STALE, `${STALE}:x`, ` ${STALE}: x`,
+    `${STALE.toLowerCase()}: x`, '']) {
+    assert.equal(flow.personalLinkRefusal(message), null);
+    const refusal = flow.refusalOf({ message });
+    assert.equal(refusal.reason, null);
+    assert.equal(refusal.message, flow.GENERIC_REFUSAL);
+  }
+});
+
+/** A Google session adding Microsoft. Each provider returns to a new page in the same tab. */
+function addingFleet(...answers: unknown[]) {
+  const current = credentialOf(['google', PEOPLE]);
+  const added = credentialOf(['microsoft', BETA, PEOPLE]);
+  const fresh = credential(PEOPLE);
+  const joined = credentialOf(['google', PEOPLE], ['google', PEOPLE]);
+  const merged = credentialOf(['google', PEOPLE], ['microsoft', BETA, PEOPLE]);
+  const calls: unknown[] = [];
+  const sent: string[] = [];
+  window.location.assign = (url) => { sent.push(String(url)); };
+  const tokens = new FakeTokens(local);
+  tokens.setRefreshToken(current);
+  const merger: flow.AccountMerger = {
+    async mergePeople(...args) {
+      calls.push(args);
+      if (answers.length) throw answers.shift();
+      return merged;
+    },
+    async mergeCredentials(credentials) {
+      calls.push(credentials);
+      return joined;
+    },
+  };
+  const page = (cred: string) => new SignIn({
+    ...authReturning(cred, PEOPLE),
+    async authorize(i) { return `https://idp${i}.example/login`; },
+  }, tokens, CALLBACK, merger);
+  const add = async () => {
+    await page(current).startAdding(2, BETA);
+    return page(added);
+  };
+  return { merger, page, add, calls, sent, tokens, current, added, fresh, joined, merged };
+}
+
+for (const reason of [STALE, NO_PROOF] as const) {
+  test(`adding a sign-in after ${reason} joins the fresh proof and retries once`, async () => {
+    const f = addingFleet({ ...stale, message: `${reason}: sign in again with your existing personal account` });
+    const back = await f.add();
+    await assert.rejects(back.complete(RETURN), (e) => e instanceof flow.ReauthNeeded
+      && e.reason === reason && e.message === flow.REFUSAL_MESSAGES[reason]);
+    assert.equal(back.canReauth(), true);
+    assert.equal(back.reauthPending(), true);
+    assert.deepEqual(JSON.parse(sessionStorage.getItem(REAUTH_KEY) ?? 'null'), { added: f.added, confirm: false });
+    assert.equal(sessionStorage.getItem('tp-login-step-up'), BETA);
+    assert.equal(local.length, 1);
+    assert.equal(f.tokens.getRefreshToken(), f.current);
+    await back.reauthenticate(0);
+    assert.deepEqual(f.sent, ['https://idp2.example/login', 'https://idp0.example/login']);
+    assert.equal(sessionStorage.getItem('tp-login-adding'), null);
+    const retry = f.page(f.fresh);
+    await retry.complete(RETURN);
+    assert.deepEqual(f.calls, [[f.current, f.added, false], [f.current, f.fresh], [f.joined, f.added, false]]);
+    assert.equal(f.tokens.getRefreshToken(), f.merged);
+    assert.equal(retry.activeTenant(), BETA);
+    assert.equal(sessionStorage.length, 0);
+  });
+}
+
+test('a second stale proof ends the retry and keeps the joined session', async () => {
+  const f = addingFleet(stale, stale);
+  const back = await f.add();
+  await assert.rejects(back.complete(RETURN), flow.ReauthNeeded);
+  await back.reauthenticate(0);
+  await assert.rejects(f.page(f.fresh).complete(RETURN), (e) => e instanceof flow.SignInRefused
+    && e.reason === STALE && e.message === flow.REFUSAL_MESSAGES[STALE]);
+  assert.equal(f.tokens.getRefreshToken(), f.joined);
+  assert.equal(sessionStorage.length, 0);
+});
+
+test('signing in again with another account keeps the original session and drops the merge', async () => {
+  const f = addingFleet(stale);
+  f.merger.mergeCredentials = async () => { throw { code: 7, message: 'different people' }; };
+  const back = await f.add();
+  await assert.rejects(back.complete(RETURN), flow.ReauthNeeded);
+  await back.reauthenticate(0);
+  await assert.rejects(f.page(f.fresh).complete(RETURN), (e) => e instanceof flow.SignInRefused
+    && e.reason === null && e.message === flow.REAUTH_OTHER_ACCOUNT);
+  assert.deepEqual(f.calls, [[f.current, f.added, false]]);
+  assert.equal(f.tokens.getRefreshToken(), f.current);
+  assert.equal(sessionStorage.length, 0);
+});
+
+test('a stale proof at confirmation retries the confirmed merge', async () => {
+  const warning = new ConfirmNeeded('Merging moves that account into this one.');
+  const f = addingFleet(warning, stale);
+  const back = await f.add();
+  await assert.rejects(back.complete(RETURN), (e) => e === warning);
+  await assert.rejects(back.confirmAdding(), (e) => e instanceof flow.ReauthNeeded && e.reason === STALE);
+  assert.deepEqual(JSON.parse(sessionStorage.getItem(REAUTH_KEY) ?? 'null'), { added: f.added, confirm: true });
+  await back.reauthenticate(0);
+  await f.page(f.fresh).complete(RETURN);
+  assert.deepEqual(f.calls, [[f.current, f.added, false], [f.current, f.added, true],
+    [f.current, f.fresh], [f.joined, f.added, true]]);
+  assert.equal(f.tokens.getRefreshToken(), f.merged);
+  assert.equal(sessionStorage.length, 0);
+});
+
+test('a warning on the retry keeps the sign-in for confirmation without another re-auth', async () => {
+  const warning = new ConfirmNeeded('Merging moves that account into this one.');
+  const f = addingFleet(stale, warning, stale);
+  const back = await f.add();
+  await assert.rejects(back.complete(RETURN), flow.ReauthNeeded);
+  await back.reauthenticate(0);
+  const retry = f.page(f.fresh);
+  await assert.rejects(retry.complete(RETURN), (e) => e === warning);
+  await assert.rejects(retry.confirmAdding(), (e) => e instanceof flow.SignInRefused && e.reason === STALE);
+  assert.deepEqual(f.calls[f.calls.length - 1], [f.joined, f.added, true]);
+  assert.equal(sessionStorage.length, 0);
+});
+
+test('a binding receipt on the re-auth return cannot start a binding or replace the session', async () => {
+  const f = addingFleet(stale);
+  const back = await f.add();
+  await assert.rejects(back.complete(RETURN), flow.ReauthNeeded);
+  await back.reauthenticate(0);
+  const auth: LoginAuth = {
+    ...authReturning(f.fresh, PEOPLE),
+    async mintCallbackTokens() {
+      assert.equal(sessionStorage.getItem(REAUTH_KEY), null, 'the return is consumed before the mint');
+      return { bindingPending: true, transactionId: 'company', receipt: 'sealed' };
+    },
+  };
+  const retry = new SignIn(auth, f.tokens, CALLBACK, f.merger);
+  await assert.rejects(retry.complete(RETURN), (e) => e instanceof flow.SignInRefused
+    && e.reason === null && e.message === flow.GENERIC_REFUSAL);
+  assert.equal(f.tokens.getRefreshToken(), f.current);
+  assert.equal(sessionStorage.length, 0);
+});
+
+test('a company-born account, an unsupported re-auth and an unknown refusal end the merge', async () => {
+  const company = 'PERSONAL_LINK_REFUSAL_COMPANY_BORN_PERSON';
+  for (const [err, reason] of [[{ code: 9, message: `${company}: x` }, company], [stale, STALE],
+    [{ code: 7, message: 'sign in again with your existing personal account' }, null]] as const) {
+    const f = addingFleet(err);
+    if (reason === STALE) delete f.merger.mergeCredentials;
+    const back = await f.add();
+    assert.equal(back.canReauth(), reason !== STALE);
+    await assert.rejects(back.complete(RETURN), (e) => e instanceof flow.SignInRefused
+      && e.reason === reason && e.message === (reason ? flow.REFUSAL_MESSAGES[reason] : flow.GENERIC_REFUSAL));
+    assert.equal(sessionStorage.length, 0);
+    await assert.rejects(back.confirmAdding(), /Nothing is waiting to be added/);
+  }
+});
+
+test('a merge error without a reason or status is rethrown unchanged', async () => {
+  const network = new Error('network down');
+  const back = await addingFleet(network).add();
+  await assert.rejects(back.complete(RETURN), (e) => e === network);
+});
+
+test('cancelling or signing out drops the sign-in waiting for re-auth and its tenant', async () => {
+  for (const action of ['cancelReauth', 'cancelAdding', 'signOut'] as const) {
+    const back = await addingFleet(stale).add();
+    await assert.rejects(back.complete(RETURN), flow.ReauthNeeded);
+    await back[action]();
+    assert.equal(back.reauthPending(), false);
+    assert.equal(sessionStorage.length, 0);
+    await assert.rejects(back.reauthenticate(0), /Nothing is waiting to be added/);
+  }
+});
+
+test('a re-auth redirect answered after Cancel leaves the person on the page', async () => {
+  const f = addingFleet(stale);
+  const back = await f.add();
+  await assert.rejects(back.complete(RETURN), flow.ReauthNeeded);
+  let answer!: (url: string) => void;
+  const auth: LoginAuth = {
+    ...authReturning(f.fresh, PEOPLE),
+    authorize: () => new Promise((resolve) => { answer = resolve; }),
+  };
+  const signIn = new SignIn(auth, f.tokens, CALLBACK, f.merger);
+  const starting = signIn.reauthenticate(0);
+  signIn.cancelReauth();
+  answer('https://idp0.example/login');
+  await starting;
+  assert.deepEqual(f.sent, ['https://idp2.example/login']);
+  assert.equal(sessionStorage.length, 0);
+});

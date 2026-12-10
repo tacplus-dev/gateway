@@ -4,7 +4,7 @@
 // The sign-in page: one function that owns a container element and renders
 // the flow into it under the consumer's brand. A consumer that wants its own
 // markup uses SignIn (flow.ts) directly and never calls this.
-import { SignIn, LinkPersonalNeeded, BindingConfirmNeeded, BindingFailed, CompanyNotRegistered, ConfirmNeeded, StepUpNeeded, isCallback, type AccountSignIn, type BindingView, type CompanySignIn, type Identity, type Membership, type Provider } from './flow.js';
+import { SignIn, LinkPersonalNeeded, BindingConfirmNeeded, BindingFailed, CompanyNotRegistered, ConfirmNeeded, ReauthNeeded, SignInRefused, StepUpNeeded, isCallback, type AccountSignIn, type BindingView, type CompanySignIn, type Identity, type Membership, type Provider } from './flow.js';
 import type { FleetApp } from './apps.js';
 
 export interface Brand {
@@ -140,7 +140,8 @@ export function mountSignIn(container: HTMLElement, signIn: SignIn, brand: Brand
         go(i).catch((err) => {
           for (const x of buttons) x.disabled = false;
           b.innerHTML = idle;
-          if (err instanceof ConfirmNeeded || err instanceof StepUpNeeded || !error) fail(err);
+          if (err instanceof ConfirmNeeded || err instanceof StepUpNeeded
+            || err instanceof ReauthNeeded || err instanceof SignInRefused || !error) fail(err);
           else error.textContent = message(err);
         });
       });
@@ -422,6 +423,18 @@ export function mountSignIn(container: HTMLElement, signIn: SignIn, brand: Brand
     });
   };
 
+  const showReauth = async (err: ReauthNeeded) => {
+    const providers = await signIn.startProviders();
+    render(`<h2>Sign in again to continue</h2><p>${escape(err.message)}</p>
+      ${providerButtons(providers, (p) => `Sign in with ${p.name}`, 'reauth')}${errorLine}
+      <button class="tp-secondary" data-tp="cancel">Cancel</button>`);
+    onProvider(providers, 'reauth', (p) => `Signing in with ${p.name}…`, (i) => signIn.reauthenticate(i));
+    container.querySelector('[data-tp="cancel"]')?.addEventListener('click', () => {
+      signIn.cancelReauth();
+      run();
+    });
+  };
+
   const fail = (err: unknown) => {
     if (err instanceof LinkPersonalNeeded) {
       showLinkPersonal(err.view).catch(fail);
@@ -445,6 +458,16 @@ export function mountSignIn(container: HTMLElement, signIn: SignIn, brand: Brand
       showStepUp(err).catch(fail);
       return;
     }
+    if (err instanceof ReauthNeeded) {
+      showReauth(err).catch(fail);
+      return;
+    }
+    if (err instanceof SignInRefused) {
+      render(`<p class="tp-error" role="alert" data-reason="${err.reason ?? 'unknown'}">${escape(err.message)}</p>
+        <button class="tp-secondary" data-tp="back">Back</button>`);
+      container.querySelector('[data-tp="back"]')?.addEventListener('click', run);
+      return;
+    }
     render(`<p class="tp-error">${escape(message(err))}</p><button class="tp-secondary" data-tp="retry">Try again</button>`);
     container.querySelector('[data-tp="retry"]')?.addEventListener('click', () => {
       history.replaceState(null, '', window.location.pathname);
@@ -456,9 +479,13 @@ export function mountSignIn(container: HTMLElement, signIn: SignIn, brand: Brand
     (async () => {
       signIn.cancelCompany();
       render('<p>Loading…</p>');
-      if (isCallback(window.location.search)) await signIn.complete(window.location.search);
+      const callback = isCallback(window.location.search);
+      if (callback) await signIn.complete(window.location.search);
       const me = await signIn.current();
-      if (me) return showIdentity(me);
+      if (me) {
+        if (!callback && signIn.reauthPending()) signIn.cancelReauth();
+        return showIdentity(me);
+      }
       const stage = signIn.pendingBinding();
       if (stage === 'link' || stage === 'personal') return showLinkPersonal();
       if (stage === 'confirm') return showBindingConfirm(await signIn.reviewBinding());

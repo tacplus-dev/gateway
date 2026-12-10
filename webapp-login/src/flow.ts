@@ -15,6 +15,10 @@
 // The session token is the kernel's session credential: a set of proofs, one
 // per sign-in. Adding a sign-in runs the same provider flow again and then asks
 // kernel to make the two credentials one person (UserMint.MergePeople).
+// When kernel refuses to add a sign-in, the status message starts with a stable
+// PersonalLinkRefusal reason that the page maps to its words in one table.
+// If proof of the person's existing personal account is missing or older than
+// 600 s (kernel#26 K3), the page asks them to sign in with it again and retries once.
 // Signing out of one provider drops that provider's proofs and keeps the rest
 // (UserMint.RevokeCredentialProof); dropping the last is signing out of all.
 //
@@ -110,6 +114,8 @@ export interface SessionTokens {
  * applies (the fresh sign-in already belongs to an existing account). */
 export interface AccountMerger {
   mergePeople(current: string, added: string, confirm: boolean): Promise<string>;
+  /** kernel.UserMint.MergeCredentials joins credentials of the same person and refuses any others. */
+  mergeCredentials?(credentials: string[]): Promise<string>;
 }
 
 /** What is left of a session after signing out of one provider. */
@@ -174,6 +180,80 @@ export interface AccountManager {
 /** Kernel's warning path: the added sign-in belongs to an account with its own
  * history, or deleting the account, which says what would be lost. */
 export class ConfirmNeeded extends Error {}
+
+/** The kernel.proto PersonalLinkRefusal names this page recognizes. */
+export const PERSONAL_LINK_REFUSALS = [
+  'PERSONAL_LINK_REFUSAL_COMPANY_BORN_PERSON',
+  'PERSONAL_LINK_REFUSAL_NO_PERSONAL_PROOF',
+  'PERSONAL_LINK_REFUSAL_ANCHOR_PROOF_STALE',
+  'PERSONAL_LINK_REFUSAL_COMPANY_LEG',
+  'PERSONAL_LINK_REFUSAL_NOT_PERSONAL_ACCOUNT',
+  'PERSONAL_LINK_REFUSAL_NO_OPEN_LINK',
+  'PERSONAL_LINK_REFUSAL_LEG_ALREADY_RECORDED',
+  'PERSONAL_LINK_REFUSAL_LEG_NOT_FRESH',
+  'PERSONAL_LINK_REFUSAL_NO_LEG_YET',
+  'PERSONAL_LINK_REFUSAL_LINKED_TO_ANOTHER_PERSON',
+  'PERSONAL_LINK_REFUSAL_ALREADY_LINKED',
+  'PERSONAL_LINK_REFUSAL_TRANSACTION_IN_USE',
+] as const;
+export type PersonalLinkRefusal = (typeof PERSONAL_LINK_REFUSALS)[number];
+
+/** Kernel starts a refusal with the enum name and ": ". Only that name is stable. */
+export function personalLinkRefusal(message: string): PersonalLinkRefusal | null {
+  const end = message.indexOf(': ');
+  if (end < 0) return null;
+  const prefix = message.slice(0, end);
+  return PERSONAL_LINK_REFUSALS.find((name) => name === prefix) ?? null;
+}
+
+/** The one place a reason becomes the words the person reads. An unknown reason uses GENERIC_REFUSAL. */
+export const REFUSAL_MESSAGES: Record<PersonalLinkRefusal, string> = {
+  PERSONAL_LINK_REFUSAL_COMPANY_BORN_PERSON: "Your account was started with a company sign-in and has no personal account yet, so another sign-in can't be added to it here.",
+  PERSONAL_LINK_REFUSAL_NO_PERSONAL_PROOF: 'To add a sign-in, first sign in with the personal account you already use here (Apple, Google or Microsoft).',
+  PERSONAL_LINK_REFUSAL_ANCHOR_PROOF_STALE: 'To add a sign-in, first sign in again with the personal account you already use here. It has been more than 10 minutes.',
+  PERSONAL_LINK_REFUSAL_COMPANY_LEG: 'That sign-in went through a company. Choose a personal account (Apple, Google or Microsoft).',
+  PERSONAL_LINK_REFUSAL_NOT_PERSONAL_ACCOUNT: "That account is managed by a company, so it can't be added as a personal account. Choose a personal account.",
+  PERSONAL_LINK_REFUSAL_NO_OPEN_LINK: 'This step has expired or was already used. Start again.',
+  PERSONAL_LINK_REFUSAL_LEG_ALREADY_RECORDED: 'This step already has its new sign-in. Start again to add a different one.',
+  PERSONAL_LINK_REFUSAL_LEG_NOT_FRESH: 'That sign-in was not fresh. Start again and sign in when asked.',
+  PERSONAL_LINK_REFUSAL_NO_LEG_YET: 'Sign in with the account to add before confirming.',
+  PERSONAL_LINK_REFUSAL_LINKED_TO_ANOTHER_PERSON: "That account already belongs to another person here, so it can't be added to yours.",
+  PERSONAL_LINK_REFUSAL_ALREADY_LINKED: 'That account is already one of your sign-ins.',
+  PERSONAL_LINK_REFUSAL_TRANSACTION_IN_USE: 'Another sign-in step is in progress in this browser. Start again.',
+};
+/** What the page says when it cannot identify the reason kernel refused a sign-in. */
+export const GENERIC_REFUSAL = "The sign-in was refused for a reason this page doesn't know. Start again, and if it keeps happening, contact your administrator.";
+/** What the page says when the sign-in used for reauthentication belongs to another account. */
+export const REAUTH_OTHER_ACCOUNT = "That isn't an account already linked to you. Sign in with the personal account you already use here, then try again.";
+
+/** A refused sign-in, with its reason when known and a message for the person. */
+export class SignInRefused extends Error {
+  readonly reason: PersonalLinkRefusal | null;
+  constructor(reason: PersonalLinkRefusal | null, message = reason ? REFUSAL_MESSAGES[reason] : GENERIC_REFUSAL) {
+    super(message);
+    this.reason = reason;
+  }
+}
+
+/** Reads the refusal reason from an error's message and looks up the words to show. */
+export function refusalOf(err: unknown): SignInRefused {
+  const message = (err as { message?: unknown } | null)?.message;
+  return new SignInRefused(typeof message === 'string' ? personalLinkRefusal(message) : null);
+}
+
+function hasGrpcCode(err: unknown): boolean {
+  const code = (err as { code?: unknown } | null)?.code;
+  return typeof code === 'number' && Number.isInteger(code) && code >= 1 && code <= 16;
+}
+
+/** Adding a sign-in needs fresh proof of the person's existing personal account. */
+export class ReauthNeeded extends Error {
+  readonly reason: 'PERSONAL_LINK_REFUSAL_NO_PERSONAL_PROOF' | 'PERSONAL_LINK_REFUSAL_ANCHOR_PROOF_STALE';
+  constructor(reason: ReauthNeeded['reason']) {
+    super(REFUSAL_MESSAGES[reason]);
+    this.reason = reason;
+  }
+}
 
 /** Kernel refused a tenant no live proof vouches for: sign in with that tenant's
  * identity provider (startAdding with the tenant) and the switch completes. */
@@ -362,6 +442,12 @@ function newTransactionId(): string {
 }
 
 const ADDING_KEY = 'tp-login-adding';
+const REAUTH_KEY = 'tp-login-reauth';
+interface PendingReauth {
+  added: string;
+  confirm: boolean;
+  stage?: 'reauth';
+}
 /** The tenant an adding sign-in is the step-up for. */
 const STEP_UP_KEY = 'tp-login-step-up';
 /** The tenant the session's access tokens are minted for; kept across reloads. */
@@ -424,11 +510,16 @@ export class SignIn {
   }
 
   /** A fresh sign-in waiting for the person to confirm the merge. */
-  private pendingAdded: string | null = null;
+  private pendingAdded: { added: string; retried: boolean } | null = null;
 
   /** Whether this app can add a sign-in to the session. */
   canAdd(): boolean {
     return this.merger !== undefined;
+  }
+
+  /** Whether this app can join a fresh proof to the session for a waiting merge. */
+  canReauth(): boolean {
+    return this.merger?.mergeCredentials !== undefined;
   }
 
   /** The sign-ins the current session holds. */
@@ -502,17 +593,74 @@ export class SignIn {
   /** Completes a merge the person confirmed after ConfirmNeeded. */
   async confirmAdding(): Promise<void> {
     const current = this.tokens.getRefreshToken();
-    const added = this.pendingAdded;
+    const pending = this.pendingAdded;
     this.pendingAdded = null;
-    if (!this.merger || !current || !added) throw new Error('Nothing is waiting to be added.');
-    this.tokens.setRefreshToken(await this.merger.mergePeople(current, added, true));
-    await this.finishStepUp();
+    if (!current || !pending?.added) throw new Error('Nothing is waiting to be added.');
+    await this.mergeAdding(current, pending.added, true, pending.retried);
   }
 
   /** Drops a fresh sign-in the person chose not to merge. */
   cancelAdding(): void {
     this.pendingAdded = null;
+    this.cancelReauth();
+  }
+
+  /** Drops the merge waiting for reauthentication and any tenant switch it would complete. */
+  cancelReauth(): void {
+    sessionStorage.removeItem(REAUTH_KEY);
     sessionStorage.removeItem(STEP_UP_KEY);
+  }
+
+  /** Whether this tab has a merge waiting for the person to sign in again. */
+  reauthPending(): boolean {
+    return sessionStorage.getItem(REAUTH_KEY) !== null;
+  }
+
+  private waitingReauth(): PendingReauth | null {
+    const stored = sessionStorage.getItem(REAUTH_KEY);
+    if (stored === null) return null;
+    try {
+      const t: PendingReauth = JSON.parse(stored);
+      if (typeof t.added === 'string' && t.added && typeof t.confirm === 'boolean'
+        && (t.stage === undefined || t.stage === 'reauth')) return t;
+    } catch {
+      // An unreadable credential cannot be added.
+    }
+    this.cancelReauth();
+    throw new SignInRefused(null);
+  }
+
+  /** Starts an ordinary provider sign-in. On return, MergeCredentials joins it to the session and the waiting merge is retried once. */
+  async reauthenticate(providerIndex: number): Promise<void> {
+    const waiting = this.waitingReauth();
+    if (!waiting) throw new Error('Nothing is waiting to be added.');
+    sessionStorage.setItem(REAUTH_KEY, JSON.stringify({ ...waiting, stage: 'reauth' }));
+    await this.start(providerIndex);
+  }
+
+  private async mergeAdding(current: string, added: string, confirm: boolean, retried: boolean): Promise<void> {
+    if (!this.merger) throw new Error('Nothing is waiting to be added.');
+    let merged: string;
+    try {
+      merged = await this.merger.mergePeople(current, added, confirm);
+    } catch (err) {
+      if (err instanceof ConfirmNeeded) {
+        if (!confirm || retried) this.pendingAdded = { added, retried };
+        throw err;
+      }
+      const refusal = refusalOf(err);
+      const reason = refusal.reason;
+      if (!retried && this.canReauth() && (reason === 'PERSONAL_LINK_REFUSAL_NO_PERSONAL_PROOF'
+        || reason === 'PERSONAL_LINK_REFUSAL_ANCHOR_PROOF_STALE')) {
+        sessionStorage.setItem(REAUTH_KEY, JSON.stringify({ added, confirm }));
+        throw new ReauthNeeded(reason);
+      }
+      this.cancelAdding();
+      if (reason || hasGrpcCode(err)) throw refusal;
+      throw err;
+    }
+    this.tokens.setRefreshToken(merged);
+    await this.finishStepUp();
   }
 
   /** Completes the switch an added sign-in was the step-up for. */
@@ -534,7 +682,10 @@ export class SignIn {
 
   /** Sends the browser to the provider. Does not return on success. */
   async start(providerIndex: number): Promise<void> {
-    window.location.assign(await this.auth.authorize(providerIndex, this.callbackUrl));
+    const waiting = sessionStorage.getItem(REAUTH_KEY);
+    const url = await this.auth.authorize(providerIndex, this.callbackUrl);
+    // Cancel may have discarded the waiting sign-in while oauth was answering.
+    if (!waiting || waiting === sessionStorage.getItem(REAUTH_KEY)) window.location.assign(url);
   }
 
   /** The registered company the person looked up last, until they continue to
@@ -710,18 +861,46 @@ export class SignIn {
     this.setActiveTenant(tenant);
   }
 
+  private async mintReturn(params: URLSearchParams): Promise<CallbackTokens | BindingLeg> {
+    const error = params.get('error');
+    if (error) throw new Error(`Sign-in did not finish (${error}).`);
+    return this.auth.mintCallbackTokens(params.get('code') ?? '', params.get('state') ?? '');
+  }
+
+  private async completeReauth(params: URLSearchParams, waiting: PendingReauth): Promise<void> {
+    // Consume the return before the mint so a reload cannot replay it.
+    sessionStorage.removeItem(REAUTH_KEY);
+    history.replaceState(null, '', window.location.pathname);
+    let joined: string;
+    try {
+      const fresh = await this.mintReturn(params);
+      const current = this.tokens.getRefreshToken();
+      if (fresh.bindingPending || !current || !this.merger?.mergeCredentials) throw new SignInRefused(null);
+      joined = await this.merger.mergeCredentials([current, fresh.refreshToken]).catch((err) => {
+        if (hasGrpcCode(err)) throw new SignInRefused(null, REAUTH_OTHER_ACCOUNT);
+        throw err;
+      });
+    } catch (err) {
+      this.cancelReauth();
+      const refusal = refusalOf(err);
+      if (refusal.reason || hasGrpcCode(err)) throw refusal;
+      throw err;
+    }
+    this.tokens.setRefreshToken(joined);
+    await this.mergeAdding(joined, waiting.added, waiting.confirm, true);
+  }
+
   /** Finishes the provider's return and cleans the URL before showing the next step. */
   async complete(search: string): Promise<void> {
     const params = new URLSearchParams(search);
-    const error = params.get('error');
-    if (error) throw new Error(`Sign-in did not finish (${error}).`);
+    const waiting = this.waitingReauth();
+    if (waiting?.stage === 'reauth') return this.completeReauth(params, waiting);
     const adding = sessionStorage.getItem(ADDING_KEY) !== null;
     sessionStorage.removeItem(ADDING_KEY);
-    const minted = await this.auth.mintCallbackTokens(params.get('code') ?? '', params.get('state') ?? '');
+    const minted = await this.mintReturn(params);
     history.replaceState(null, '', window.location.pathname);
     if (minted.bindingPending) return this.completeBinding(minted);
     if (this.auth.mintBoundSignIn) this.cancelBinding();
-    const refresh = minted.refreshToken;
     const current = this.tokens.getRefreshToken();
     if (!adding || !this.merger || !current) {
       sessionStorage.removeItem(STEP_UP_KEY);
@@ -731,13 +910,7 @@ export class SignIn {
     // Adding: the session (still the current credential, which is also what
     // authenticates the call) and the fresh sign-in become one person. The
     // active tenant stays, unless the sign-in was a step-up for another.
-    try {
-      this.tokens.setRefreshToken(await this.merger.mergePeople(current, refresh, false));
-      await this.finishStepUp();
-    } catch (err) {
-      if (err instanceof ConfirmNeeded) this.pendingAdded = refresh;
-      throw err;
-    }
+    await this.mergeAdding(current, minted.refreshToken, false, false);
   }
 
   /** The signed-in identity, or null when there is no usable session. */
@@ -779,6 +952,7 @@ export class SignIn {
   /** Forgets the session here. */
   private forget(): void {
     this.cancelBinding();
+    this.cancelAdding();
     this.tokens.clear();
     this.forgetCompany();
     localStorage.removeItem(TENANT_KEY);

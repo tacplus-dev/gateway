@@ -10,7 +10,7 @@ import { afterEach, beforeEach, test } from 'node:test';
 import { Window } from 'happy-dom';
 import type { Brand } from '../src/page.ts';
 import type { AccountSignIn, Identity, LoginAuth, Membership, Provider, ProviderState, SessionTokens, SignIn, SignedInWith } from '../src/flow.ts';
-const { ConfirmNeeded, StepUpNeeded, SignIn: RealSignIn } = await import('../src/flow.ts');
+const { ConfirmNeeded, ReauthNeeded, REFUSAL_MESSAGES, GENERIC_REFUSAL, refusalOf, StepUpNeeded, SignIn: RealSignIn } = await import('../src/flow.ts');
 
 // page.ts imports './flow.js', as its consumers' bundlers resolve it; node
 // finds the .ts source.
@@ -56,6 +56,7 @@ const stub = (redirect: Redirect, me: Identity | null = null, held: SignedInWith
   canUseCompany: () => false,
   cancelCompany: () => {},
   pendingBinding: () => null,
+  reauthPending: () => false,
   current: async () => me,
   start: (i: number) => redirect.begin(i),
   startAdding: (i: number) => redirect.begin(i),
@@ -706,4 +707,86 @@ test('reloading confirmation reads both identities again without signing in', as
   assert.ok(c.querySelector('[data-tp="binding-personal"]')?.textContent?.includes(view.personalEmail));
   const preview = { transactionId: bindingId, companyReceipt: 'company', personalReceipt: 'personal', confirm: false, skipPersonal: false };
   assert.deepEqual(calls, [preview, preview]);
+});
+
+const STALE = 'PERSONAL_LINK_REFUSAL_ANCHOR_PROOF_STALE';
+const raw = 'server detail for the administrator';
+
+/** The add callback over a signed-in session and a kernel that refuses the merge. */
+function refusedAdd(reason: string, code: number) {
+  const oauth = new FakeOauth([GOOGLE, APPLE, MICROSOFT, { name: 'Okta', providerIndex: 3 }], {});
+  const auth: LoginAuth = {
+    ...oauth.auth(),
+    async mintCallbackTokens() { return { refreshToken: 'added', accessToken: 'e30.e30.sig' }; },
+  };
+  const tokens = { ...signedOut, getRefreshToken: () => 'current', provider: () => 'e30.e30.sig' };
+  const merger = {
+    async mergePeople() { throw Object.assign(new Error(`${reason}: ${raw}`), { code }); },
+    async mergeCredentials() { return 'joined'; },
+  };
+  win.location.assign = (url) => { oauth.sent.push(String(url)); };
+  const page = () => mount(new RealSignIn(auth, tokens, 'https://app.example.com/', merger));
+  sessionStorage.setItem('tp-login-adding', '1');
+  win.history.replaceState(null, '', '/?code=c&state=s');
+  return { page, oauth };
+}
+
+test('a stale add callback asks for a fresh personal sign-in and sends the person to their choice', async () => {
+  const { page, oauth } = refusedAdd(STALE, 7);
+  const c = await page();
+  assert.equal(c.querySelector('h2')?.textContent, 'Sign in again to continue');
+  assert.ok(c.textContent?.includes(REFUSAL_MESSAGES[STALE]));
+  assert.ok(!c.textContent?.includes(raw));
+  assert.deepEqual(labels(c, 'reauth'), ['Sign in with Google', 'Sign in with Apple', 'Sign in with Microsoft']);
+  buttons(c, 'reauth')[1].click();
+  await settled();
+  assert.deepEqual(oauth.sent, ['https://idp1.example/authorize']);
+  assert.equal(JSON.parse(sessionStorage.getItem('tp-login-reauth') ?? 'null').stage, 'reauth');
+});
+
+test('Cancel and reload both return to the identity and abandon the waiting sign-in', async () => {
+  for (const cancel of [true, false]) {
+    const { page } = refusedAdd(STALE, 7);
+    let c = await page();
+    assert.ok(sessionStorage.getItem('tp-login-reauth'));
+    assert.deepEqual(labels(c, 'cancel'), ['Cancel']);
+    if (cancel) {
+      buttons(c, 'cancel')[0].click();
+      await settled();
+    } else {
+      c = await page();
+    }
+    assert.equal(sessionStorage.length, 0);
+    assert.match(c.textContent ?? '', /Sign out of all/);
+  }
+});
+
+test('a refused add shows the page message and reason, and Back returns to the identity', async () => {
+  const company = 'PERSONAL_LINK_REFUSAL_COMPANY_BORN_PERSON';
+  for (const [reason, code, message, shown] of [[company, 9, REFUSAL_MESSAGES[company], company],
+    ['PERSONAL_LINK_REFUSAL_NEW', 7, GENERIC_REFUSAL, 'unknown']] as const) {
+    const c = await refusedAdd(reason, code).page();
+    const alert = c.querySelector<HTMLElement>('.tp-error[role="alert"]');
+    assert.equal(alert?.textContent, message);
+    assert.equal(alert?.dataset.reason, shown);
+    assert.ok(!c.textContent?.includes(raw));
+    assert.deepEqual(labels(c, 'back'), ['Back']);
+    buttons(c, 'back')[0].click();
+    await settled();
+    assert.match(c.textContent ?? '', /Sign out of all/);
+  }
+});
+
+test('an add button routes a re-auth or refusal to its screen', async () => {
+  for (const err of [new ReauthNeeded(STALE), refusalOf({ message: `${STALE}: ${raw}` })]) {
+    const signIn = stub(new Redirect(), ME);
+    signIn.startAdding = async () => { throw err; };
+    const c = await mount(signIn);
+    buttons(c, 'add')[0].click();
+    await settled();
+    assert.equal(buttons(c, 'add').length, 0);
+    assert.ok(buttons(c, err instanceof ReauthNeeded ? 'reauth' : 'back').length);
+    assert.ok(c.textContent?.includes(REFUSAL_MESSAGES[STALE]));
+    assert.ok(!c.textContent?.includes(raw));
+  }
 });

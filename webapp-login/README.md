@@ -44,6 +44,12 @@ Sign-in for a tacplus fleet's web app, as a library. Two layers:
   provider's sign-ins and keeps the session in the tenant kernel's new access token is for;
   signing out of the last one is `signOut()`, which ends the session. The page offers "Sign out
   of <provider>" for a held provider, "Add <provider>" for the others, and "Sign out of all".
+- When kernel refuses an added sign-in, the exact `PersonalLinkRefusal` name before the first
+  `": "` selects the page's message from `REFUSAL_MESSAGES` in flow.ts. An unknown reason gets
+  a generic message. If proof of an existing personal sign-in is missing or older than ten
+  minutes, an app with `AccountMerger.mergeCredentials` can ask the person to sign in again
+  with that account. This tab keeps the sign-in being added in sessionStorage while kernel
+  joins the fresh proof to the same person's session, then retries the original merge once.
 - The account: with an `AccountManager` (over kernel.UserMint, each write presenting the session
   credential), `linkedAccounts()` lists the person's linked sign-ins (marking those the session
   holds) and live tenant memberships, `removeSignIn(idpId, subject)` removes one the session does
