@@ -30,6 +30,7 @@ beforeEach(() => {
   g.window = win;
   g.history = win.history;
   g.localStorage = win.localStorage;
+  g.sessionStorage = win.sessionStorage;
 });
 afterEach(async () => {
   await win.happyDOM.close();
@@ -54,6 +55,7 @@ const stub = (redirect: Redirect, me: Identity | null = null, held: SignedInWith
   startProviders: async () => [GOOGLE, APPLE],
   canUseCompany: () => false,
   cancelCompany: () => {},
+  pendingBinding: () => null,
   current: async () => me,
   start: (i: number) => redirect.begin(i),
   startAdding: (i: number) => redirect.begin(i),
@@ -600,4 +602,108 @@ test('a late remembered lookup leaves the next company ready to continue', async
   buttons(c, 'company-continue')[0].click();
   await settled();
   assert.deepEqual(oauth.sent, [ACME_IDP]);
+});
+
+const bindingKey = 'tp-login-binding';
+const bindingId = 'x'.repeat(43);
+const view = {
+  companyEmail: 'worker<one>@acme.example', tenant: '/tenants/<acme>',
+  personalEmail: 'person<two>@home.example', personalIdpId: 'google<id>', personalHasAccount: true,
+};
+
+/** Mount a new page over the tab's receipts, as after either IdP redirects back. */
+function bindingPage() {
+  const oauth = new FakeOauth([APPLE, GOOGLE, MICROSOFT, { name: 'Okta', providerIndex: 3 }], {});
+  const calls: unknown[] = [];
+  const auth: LoginAuth = {
+    ...oauth.auth(),
+    async authorize(...args) { calls.push(args); return ACME_IDP; },
+    async mintCallbackTokens(code) {
+      return { bindingPending: true, transactionId: bindingId, receipt: code, view };
+    },
+    async mintBoundSignIn(req) {
+      calls.push(req);
+      return { view, session: req.confirm ? { refreshToken: 'refresh', accessToken: 'e30.e30.sig' } : null };
+    },
+  };
+  win.location.assign = (url) => { oauth.sent.push(String(url)); };
+  const page = () => mount(new RealSignIn(auth, signedOut, 'https://app.example.com/'));
+  const callback = (personal = false) => {
+    const stored = personal ? { stage: 'personal', companyReceipt: 'company' } : { stage: 'company' };
+    sessionStorage.setItem(bindingKey, JSON.stringify({ id: bindingId, ...stored }));
+    win.history.replaceState(null, '', personal ? '/?code=personal&state=s' : '/?code=company&state=s');
+    return page();
+  };
+  return { page, callback, calls, auth, oauth };
+}
+
+test('the link prompt names the company and offers the start providers, skip and cancel', async () => {
+  const { callback, calls, oauth } = bindingPage();
+  const c = await callback();
+  assert.equal(c.querySelector('h2')?.textContent, 'Link your personal account');
+  assert.ok(c.textContent?.includes(view.companyEmail));
+  assert.ok(c.textContent?.includes(view.tenant));
+  assert.deepEqual(labels(c, 'link'), ['Link Apple', 'Link Google', 'Link Microsoft']);
+  assert.deepEqual(labels(c, 'skip-link'), ['Skip for now']);
+  assert.deepEqual(labels(c, 'cancel-binding'), ['Cancel']);
+  buttons(c, 'link')[1].click();
+  await settled();
+  assert.deepEqual(calls, [[0, 'https://app.example.com/', { binding: true, transactionId: bindingId }]]);
+  assert.deepEqual(oauth.sent, [ACME_IDP]);
+});
+
+test('confirmation names both identities as text and offers both sign-in choices', async () => {
+  for (const skip of [false, true]) {
+    const { callback, calls } = bindingPage();
+    const c = await callback(true);
+    const company = c.querySelector('[data-tp="binding-company"]')?.textContent;
+    const personal = c.querySelector('[data-tp="binding-personal"]')?.textContent;
+    assert.ok(company?.includes(view.companyEmail) && company.includes(view.tenant));
+    assert.ok(personal?.includes(view.personalEmail) && personal.includes(view.personalIdpId));
+    assert.match(c.textContent ?? '', /already has an account here/i);
+    assert.deepEqual(labels(c, 'confirm-binding'), ['Confirm and sign in']);
+    assert.deepEqual(labels(c, 'skip-link'), ["Don't link, sign in with my company only"]);
+    assert.deepEqual(labels(c, 'cancel-binding'), ['Cancel']);
+    buttons(c, skip ? 'skip-link' : 'confirm-binding')[0].click();
+    await settled();
+    assert.deepEqual(calls[1], { transactionId: bindingId, companyReceipt: 'company',
+      personalReceipt: skip ? '' : 'personal', confirm: true, skipPersonal: skip });
+    assert.equal(sessionStorage.getItem(bindingKey), null);
+  }
+});
+
+test('a binding failure shows an alert and Start again returns to the providers', async () => {
+  const { callback, auth } = bindingPage();
+  auth.mintBoundSignIn = async () => { throw new Error('expired <receipt>'); };
+  const c = await callback();
+  buttons(c, 'skip-link')[0].click();
+  await settled();
+  assert.ok(c.querySelector('.tp-error[role="alert"]')?.textContent?.includes('expired <receipt>'));
+  const again = [...c.querySelectorAll('button')].find((b) => b.textContent === 'Start again');
+  assert.ok(again);
+  again.click();
+  await settled();
+  assert.deepEqual(labels(c, 'p'), ['Continue with Apple', 'Continue with Google', 'Continue with Microsoft']);
+});
+
+test('reloading the link prompt offers linking again and Cancel discards the receipt', async () => {
+  const { page, callback, calls } = bindingPage();
+  await callback();
+  assert.equal(win.location.search, '');
+  const c = await page();
+  assert.equal(c.querySelector('h2')?.textContent, 'Link your personal account');
+  buttons(c, 'cancel-binding')[0].click();
+  await settled();
+  assert.equal(sessionStorage.getItem(bindingKey), null);
+  assert.equal(buttons(c, 'p').length, 3);
+  assert.deepEqual(calls, []);
+});
+
+test('reloading confirmation reads both identities again without signing in', async () => {
+  const { page, callback, calls } = bindingPage();
+  await callback(true);
+  const c = await page();
+  assert.ok(c.querySelector('[data-tp="binding-personal"]')?.textContent?.includes(view.personalEmail));
+  const preview = { transactionId: bindingId, companyReceipt: 'company', personalReceipt: 'personal', confirm: false, skipPersonal: false };
+  assert.deepEqual(calls, [preview, preview]);
 });

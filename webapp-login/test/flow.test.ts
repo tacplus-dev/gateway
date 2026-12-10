@@ -8,6 +8,8 @@ import assert from 'node:assert/strict';
 import { beforeEach, test } from 'node:test';
 import { CompanyNotRegistered, ConfirmNeeded, InvalidDomain, SignIn, StepUpNeeded, identityFromToken, normalizeDomain, providerKind, startProviders, providerStates, signedInWith, vouchedTenants, type LoginAuth, type SessionTokens } from '../src/flow.ts';
 
+import * as flow from '../src/flow.ts';
+
 const ALPHA = '/tenants/alpha';
 const PEOPLE = '/tenants/people';
 const BETA = '/tenants/beta';
@@ -633,4 +635,182 @@ test('remembering another company replaces the first one', async () => {
   await signIn.continueWithCompany(true);
   assert.equal(local.getItem(COMPANY_KEY), 'two.example');
   assert.equal(local.length, 1);
+});
+
+const BINDING_KEY = 'tp-login-binding';
+const CALLBACK = 'https://fleet.example/';
+const RETURN = '?code=c&state=s';
+const companyView = { tenant: ALPHA, companyEmail: 'p@acme.example', personalIdpId: '', personalEmail: '', personalHasAccount: false };
+const both = { ...companyView, personalIdpId: 'apple', personalEmail: 'p@home.example', personalHasAccount: true };
+const session = { refreshToken: credential(ALPHA, PEOPLE), accessToken: accessToken(ALPHA) };
+
+/** A company sign-in that opens a binding, then a fresh personal sign-in. */
+function bindingFleet() {
+  const calls: unknown[] = [];
+  const ids: string[] = [];
+  const sent: string[] = [];
+  window.location.assign = (url) => { sent.push(String(url)); };
+  const leg = { bindingPending: true as const, receipt: 'company-seal', transactionId: '', view: companyView };
+  const auth: LoginAuth = {
+    ...authReturning(session.refreshToken, ALPHA),
+    async authorizeSignInDomain(_domain, _url, id) {
+      ids.push(id ?? '');
+      leg.transactionId = id ?? '';
+      return ACME_IDP;
+    },
+    async authorize(...args) { calls.push(args); return 'https://personal.example/login'; },
+    async mintCallbackTokens() { return leg; },
+    async mintBoundSignIn(req) {
+      calls.push(req);
+      return { view: both, session: req.confirm ? session : null };
+    },
+  };
+  const tokens = new FakeTokens(local);
+  const signIn = new SignIn(auth, tokens, CALLBACK);
+  const begin = async () => {
+    await signIn.lookUpCompany('acme.example');
+    await signIn.continueWithCompany();
+  };
+  const company = async () => {
+    await begin();
+    await assert.rejects(signIn.complete(RETURN), flow.LinkPersonalNeeded);
+  };
+  const personal = async () => {
+    await company();
+    await signIn.linkPersonal(1);
+    leg.receipt = 'personal-seal';
+    await assert.rejects(signIn.complete(RETURN), flow.BindingConfirmNeeded);
+  };
+  const request = (confirm: boolean, skipPersonal = false) => ({
+    transactionId: ids[0], companyReceipt: 'company-seal', personalReceipt: skipPersonal ? '' : 'personal-seal', confirm, skipPersonal,
+  });
+  return { signIn, tokens, auth, ids, leg, calls, sent, begin, company, personal, request };
+}
+
+const storedBinding = () => JSON.parse(sessionStorage.getItem(BINDING_KEY) ?? 'null');
+
+test('each company lookup draws a fresh transaction and only Continue saves it in this tab', async () => {
+  const { signIn, ids } = bindingFleet();
+  await signIn.lookUpCompany('acme.example');
+  await signIn.lookUpCompany('acme.example');
+  for (const id of ids) assert.match(id, /^[A-Za-z0-9_-]{43}$/);
+  assert.notEqual(ids[0], ids[1]);
+  assert.equal(sessionStorage.length, 0);
+  await signIn.continueWithCompany();
+  assert.deepEqual(storedBinding(), { id: ids[1], stage: 'company' });
+  assert.equal(sessionStorage.length, 1);
+  assert.equal(local.length, 0);
+});
+
+test('the company callback keeps only its receipt and asks to link a personal account', async () => {
+  const { signIn, ids, begin, tokens } = bindingFleet();
+  await begin();
+  await assert.rejects(signIn.complete(RETURN), (e) => e instanceof flow.LinkPersonalNeeded && e.view === companyView);
+  assert.deepEqual(storedBinding(), { id: ids[0], companyReceipt: 'company-seal', stage: 'link' });
+  assert.equal(sessionStorage.length, 1);
+  assert.equal(local.length, 0);
+  assert.equal(tokens.getRefreshToken(), null);
+});
+
+test('a callback with a missing or different transaction forgets the binding', async () => {
+  const { signIn, begin, leg } = bindingFleet();
+  for (const missing of [true, false]) {
+    await begin();
+    if (missing) sessionStorage.removeItem(BINDING_KEY);
+    else leg.transactionId = 'z'.repeat(43);
+    await assert.rejects(signIn.complete(RETURN), (e) => e instanceof flow.BindingFailed
+      && e.message === "This sign-in is not this browser's, or it has expired. Sign in again.");
+    assert.equal(sessionStorage.length, 0);
+    assert.equal(local.length, 0);
+  }
+});
+
+test('linkPersonal redirects with the binding leg and the company transaction', async () => {
+  const { signIn, ids, company, calls, sent } = bindingFleet();
+  await company();
+  await signIn.linkPersonal(1);
+  assert.deepEqual(calls, [[1, CALLBACK, { binding: true, transactionId: ids[0] }]]);
+  assert.deepEqual(sent, [ACME_IDP, 'https://personal.example/login']);
+  assert.equal(storedBinding().stage, 'personal');
+});
+
+test('the personal callback presents both receipts for a preview of both identities', async () => {
+  const { signIn, company, leg, calls, ids, request } = bindingFleet();
+  await company();
+  await signIn.linkPersonal(1);
+  leg.receipt = 'personal-seal';
+  await assert.rejects(signIn.complete(RETURN), (e) => e instanceof flow.BindingConfirmNeeded && e.view === both);
+  assert.deepEqual(calls.slice(1), [request(false)]);
+  assert.deepEqual(storedBinding(), { id: ids[0], stage: 'confirm', companyReceipt: 'company-seal', personalReceipt: 'personal-seal' });
+  assert.equal(sessionStorage.length, 1);
+  assert.equal(local.length, 0);
+});
+
+test('confirmBinding starts the session in its first access token tenant', async () => {
+  const { signIn, personal, tokens, calls, request } = bindingFleet();
+  await personal();
+  await signIn.confirmBinding();
+  assert.deepEqual(calls.slice(1), [request(false), request(true)]);
+  assert.equal(tokens.getRefreshToken(), session.refreshToken);
+  assert.equal((await signIn.current())?.tenant, ALPHA);
+  assert.equal(sessionStorage.length, 0);
+});
+
+test('skipBinding signs in with the company receipt alone', async () => {
+  for (const afterPersonal of [false, true]) {
+    const { signIn, company, personal, calls, request, tokens } = bindingFleet();
+    if (afterPersonal) await personal();
+    else await company();
+    await signIn.skipBinding();
+    assert.deepEqual(calls[calls.length - 1], request(true, true));
+    assert.equal(tokens.getRefreshToken(), session.refreshToken);
+    assert.equal(signIn.activeTenant(), ALPHA);
+    assert.equal(sessionStorage.length, 0);
+    await signIn.signOut();
+  }
+});
+
+test('a refused binding clears the receipts and reports the reason', async () => {
+  const { signIn, company, auth } = bindingFleet();
+  await company();
+  auth.mintBoundSignIn = async () => { throw Object.assign(new Error('binding already used'), { code: 9 }); };
+  await assert.rejects(signIn.skipBinding(), (e) => e instanceof flow.BindingFailed && e.message.includes('binding already used'));
+  assert.equal(sessionStorage.length, 0);
+  assert.equal(local.length, 0);
+});
+
+test('confirmation without a session fails and forgets the binding', async () => {
+  const { signIn, personal, auth } = bindingFleet();
+  await personal();
+  auth.mintBoundSignIn = async () => ({ view: both, session: null });
+  await assert.rejects(signIn.confirmBinding(), flow.BindingFailed);
+  assert.equal(sessionStorage.length, 0);
+  assert.equal(local.length, 0);
+});
+
+test('a company lookup without binding support uses the original two arguments', async () => {
+  const { signIn, auth } = bindingFleet();
+  delete auth.mintBoundSignIn;
+  const calls: unknown[] = [];
+  auth.authorizeSignInDomain = async (...args) => { calls.push(args); return ACME_IDP; };
+  await signIn.lookUpCompany('acme.example');
+  await signIn.continueWithCompany();
+  assert.deepEqual(calls, [['acme.example', CALLBACK]]);
+  assert.equal(sessionStorage.length, 0);
+});
+
+test('signing out forgets the binding in this tab', async () => {
+  const { signIn } = bindingFleet();
+  sessionStorage.setItem(BINDING_KEY, JSON.stringify({ id: 'x'.repeat(43), stage: 'company' }));
+  await signIn.signOut();
+  assert.equal(sessionStorage.length, 0);
+});
+
+test('an already bound company signs in directly and forgets the transaction', async () => {
+  const { signIn, begin, auth, tokens } = bindingFleet();
+  await begin();
+  auth.mintCallbackTokens = async () => session;
+  await signIn.complete(RETURN);
+  assert.equal(tokens.getRefreshToken(), session.refreshToken);
+  assert.equal(sessionStorage.length, 0);
 });

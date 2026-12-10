@@ -22,6 +22,15 @@ Sign-in for a tacplus fleet's web app, as a library. Two layers:
   Leave the box unchecked on shared or public devices. The remembered company has its own
   sign-in button that looks it up again and shows the current host before each redirect.
   Forget removes the domain, as does ending the session.
+- First company sign-in (#19). An app opts in with `LoginAuth.mintBoundSignIn`. The domain
+  lookup gets a fresh transaction id. Continue keeps it in this tab's sessionStorage
+  (`tp-login-binding`) across the provider redirects, along with the stage and oauth's sealed
+  receipts. A pending callback starts no session. The person can skip linking or make a fresh
+  personal sign-in with Apple, Google or Microsoft. Before confirming, the page shows the
+  company email and tenant, the personal email and provider, and whether that personal sign-in
+  already has an account here. Reloading resumes the prompt. Confirm and Skip start the session
+  in the tenant of its first access token. Cancel, sign-out and a refused binding discard the
+  transaction. An already-bound company signs in directly.
 - Tenants: a session credential's proofs vouch for tenants (an org sign-in the fleet routed
   vouches for the org and `people`, a personal one for `people`). `SignIn` keeps the tenant
   access tokens are minted for across refreshes and reloads, starting with the sign-in's first

@@ -4,7 +4,7 @@
 // The sign-in page: one function that owns a container element and renders
 // the flow into it under the consumer's brand. A consumer that wants its own
 // markup uses SignIn (flow.ts) directly and never calls this.
-import { SignIn, CompanyNotRegistered, ConfirmNeeded, StepUpNeeded, isCallback, type AccountSignIn, type CompanySignIn, type Identity, type Membership, type Provider } from './flow.js';
+import { SignIn, LinkPersonalNeeded, BindingConfirmNeeded, BindingFailed, CompanyNotRegistered, ConfirmNeeded, StepUpNeeded, isCallback, type AccountSignIn, type BindingView, type CompanySignIn, type Identity, type Membership, type Provider } from './flow.js';
 import type { FleetApp } from './apps.js';
 
 export interface Brand {
@@ -343,6 +343,56 @@ export function mountSignIn(container: HTMLElement, signIn: SignIn, brand: Brand
     });
   };
 
+  const cancelBindingButton = '<button class="tp-secondary" data-tp="cancel-binding">Cancel</button>';
+
+  // One choice per screen: while a redirect or mint is in flight, a second
+  // click cannot start a different leg or send a second confirmation.
+  const onBindingChoice = () => {
+    const buttons = [...container.querySelectorAll<HTMLButtonElement>('button[data-tp]')];
+    for (const b of buttons) {
+      b.addEventListener('click', () => {
+        for (const other of buttons) other.disabled = true;
+        switch (b.dataset.tp) {
+          case 'link':
+            signIn.linkPersonal(Number(b.dataset.i)).catch(fail);
+            break;
+          case 'confirm-binding':
+            signIn.confirmBinding().then(run, fail);
+            break;
+          case 'skip-link':
+            signIn.skipBinding().then(run, fail);
+            break;
+          case 'cancel-binding':
+            signIn.cancelBinding();
+            run();
+            break;
+        }
+      });
+    }
+  };
+
+  const showLinkPersonal = async (view?: BindingView) => {
+    const providers = await signIn.startProviders();
+    const company = [view?.companyEmail, view?.tenant].filter(Boolean).join(' · ');
+    render(`<h2>Link your personal account</h2>
+      <p>Choose a personal sign-in to link to your company account${company ? ` (${escape(company)})` : ''}.</p>
+      ${providerButtons(providers, (p) => `Link ${p.name}`, 'link')}
+      <button class="tp-secondary" data-tp="skip-link">Skip for now</button>
+      ${cancelBindingButton}`);
+    onBindingChoice();
+  };
+
+  const showBindingConfirm = (view: BindingView) => {
+    render(`<h2>Confirm your sign-in</h2>
+      <dl><dt>Company account</dt><dd data-tp="binding-company">${escape(view.companyEmail)} · ${escape(view.tenant)}</dd>
+      <dt>Personal account</dt><dd data-tp="binding-personal">${escape(view.personalEmail)} · ${escape(view.personalIdpId)}</dd></dl>
+      ${view.personalHasAccount ? '<p>This personal sign-in already has an account here.</p>' : ''}
+      <button data-tp="confirm-binding">Confirm and sign in</button>
+      <button class="tp-secondary" data-tp="skip-link">Don't link, sign in with my company only</button>
+      ${cancelBindingButton}`);
+    onBindingChoice();
+  };
+
   // Kernel's warning path: the added sign-in already belongs to an account.
   const showConfirm = (message: string) => {
     render(`<p>${escape(message)}</p>
@@ -373,6 +423,20 @@ export function mountSignIn(container: HTMLElement, signIn: SignIn, brand: Brand
   };
 
   const fail = (err: unknown) => {
+    if (err instanceof LinkPersonalNeeded) {
+      showLinkPersonal(err.view).catch(fail);
+      return;
+    }
+    if (err instanceof BindingConfirmNeeded) {
+      showBindingConfirm(err.view);
+      return;
+    }
+    if (err instanceof BindingFailed) {
+      render(`<p class="tp-error" role="alert">${escape(err.message)}</p>
+        <button class="tp-secondary" data-tp="start-again">Start again</button>`);
+      container.querySelector('[data-tp="start-again"]')?.addEventListener('click', run);
+      return;
+    }
     if (err instanceof ConfirmNeeded) {
       showConfirm(err.message);
       return;
@@ -394,8 +458,11 @@ export function mountSignIn(container: HTMLElement, signIn: SignIn, brand: Brand
       render('<p>Loading…</p>');
       if (isCallback(window.location.search)) await signIn.complete(window.location.search);
       const me = await signIn.current();
-      if (me) await showIdentity(me);
-      else await showProviders();
+      if (me) return showIdentity(me);
+      const stage = signIn.pendingBinding();
+      if (stage === 'link' || stage === 'personal') return showLinkPersonal();
+      if (stage === 'confirm') return showBindingConfirm(await signIn.reviewBinding());
+      await showProviders();
     })().catch(fail);
   };
 

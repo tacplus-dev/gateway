@@ -34,6 +34,10 @@
 // another. The page never asks for an email. On a private device the person
 // can remember one domain. Its button looks it up again on every use.
 //
+// On a first company sign-in oauth may return a sealed receipt. The person
+// can skip linking, or sign in at a personal provider and see both identities
+// before confirming. Only the final mint starts the session.
+//
 // The account is the person's, not the session's (an AccountManager over
 // kernel.UserMint, each call presenting the session credential): the sign-ins
 // linked to them and their tenant memberships (GetLinkedAccounts), removing a
@@ -50,18 +54,38 @@ export interface Provider {
 export interface LoginAuth {
   listProviders(): Promise<Provider[]>;
   /** Starts the provider's flow; returns the URL to send the browser to. */
-  authorize(providerIndex: number, callbackUrl: string): Promise<string>;
-  /** Exchanges the provider's return for the session's tokens. */
-  mintCallbackTokens(code: string, state: string): Promise<CallbackTokens>;
+  authorize(providerIndex: number, callbackUrl: string, leg?: { binding: true; transactionId: string }): Promise<string>;
+  /** Exchanges the provider's return for tokens or a receipt for the binding step. */
+  mintCallbackTokens(code: string, state: string): Promise<CallbackTokens | BindingLeg>;
   revokeSession(postLogoutRedirectUrl: string): Promise<void>;
   /** The Custom choice (oauth.Auth.AuthorizeSignInDomain): the company IdP's
    * URL to send the browser to when the domain is registered, null when it is
    * not. Without it the page offers no Custom choice. */
-  authorizeSignInDomain?(domain: string, callbackUrl: string): Promise<string | null>;
+  authorizeSignInDomain?(domain: string, callbackUrl: string, transactionId?: string): Promise<string | null>;
+  /** With no confirmation, names the identities. With it, finishes the sign-in. */
+  mintBoundSignIn?(req: {
+    transactionId: string; companyReceipt: string; personalReceipt: string; confirm: boolean; skipPersonal: boolean;
+  }): Promise<{ view: BindingView; session: CallbackTokens | null }>;
+}
+
+export interface BindingView {
+  tenant: string;
+  companyEmail: string;
+  personalIdpId: string;
+  personalEmail: string;
+  personalHasAccount: boolean;
+}
+
+export interface BindingLeg {
+  bindingPending: true;
+  receipt: string;
+  transactionId: string;
+  view?: BindingView;
 }
 
 /** What a provider's return mints (oauth.CallbackResponse). */
 export interface CallbackTokens {
+  bindingPending?: false;
   /** The session credential. */
   refreshToken: string;
   /** The first access token, in the tenant the login was routed to. */
@@ -160,6 +184,24 @@ export class StepUpNeeded extends Error {
     this.tenant = tenant;
   }
 }
+
+export class LinkPersonalNeeded extends Error {
+  readonly view?: BindingView;
+  constructor(view?: BindingView) {
+    super('Link your personal account');
+    this.view = view;
+  }
+}
+
+export class BindingConfirmNeeded extends Error {
+  readonly view: BindingView;
+  constructor(view: BindingView) {
+    super('Confirm your sign-in');
+    this.view = view;
+  }
+}
+
+export class BindingFailed extends Error {}
 
 /** A domain the page refuses before asking anyone: not a domain name. */
 export class InvalidDomain extends Error {}
@@ -297,6 +339,26 @@ export function vouchedTenants(credential: string | null): string[] {
   const tenants = proofsOf(credential).flatMap((p) =>
     Array.isArray(p.tenants) ? p.tenants.filter((t): t is string => typeof t === 'string') : []);
   return [...new Set(tenants)];
+}
+
+// sessionStorage keeps the id, stage and sealed receipts across redirects in
+// this tab and dies with it. A cookie would ride every gateway request.
+const BINDING_KEY = 'tp-login-binding';
+type BindingStage = 'company' | 'link' | 'personal' | 'confirm';
+interface BindingTransaction {
+  id: string;
+  stage: BindingStage;
+  companyReceipt?: string;
+  personalReceipt?: string;
+}
+
+function validReceipt(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && value.length <= 4096;
+}
+
+function newTransactionId(): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(32));
+  return btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
 const ADDING_KEY = 'tp-login-adding';
@@ -477,7 +539,7 @@ export class SignIn {
 
   /** The registered company the person looked up last, until they continue to
    * it or look up another. */
-  private company: CompanySignIn | null = null;
+  private company: (CompanySignIn & { transactionId?: string }) | null = null;
   private companyLookup = 0;
 
   /** Whether this app offers the Custom choice (a company's own IdP by domain). */
@@ -518,7 +580,10 @@ export class SignIn {
     const lookup = this.companyLookup;
     if (!this.auth.authorizeSignInDomain) throw new Error('This app does not offer sign-in with a company domain.');
     const domain = normalizeDomain(input);
-    const redirectUrl = await this.auth.authorizeSignInDomain(domain, this.callbackUrl);
+    const transactionId = this.auth.mintBoundSignIn ? newTransactionId() : undefined;
+    const redirectUrl = transactionId
+      ? await this.auth.authorizeSignInDomain(domain, this.callbackUrl, transactionId)
+      : await this.auth.authorizeSignInDomain(domain, this.callbackUrl);
     if (redirectUrl === null) throw new CompanyNotRegistered(domain);
     let url: URL;
     try {
@@ -530,7 +595,7 @@ export class SignIn {
     if (url.protocol !== 'https:' || url.host === '') throw new Error(`The sign-in for ${domain} answered an address that is not https.`);
     const company = { domain, host: url.host, redirectUrl };
     // A late answer cannot replace the host the person is now looking at.
-    if (lookup === this.companyLookup) this.company = company;
+    if (lookup === this.companyLookup) this.company = { ...company, transactionId };
     return company;
   }
 
@@ -540,6 +605,7 @@ export class SignIn {
     const company = this.company;
     if (!company) throw new Error('No company sign-in is waiting: enter your company\'s domain first.');
     if (remember) localStorage.setItem(COMPANY_KEY, company.domain);
+    if (company.transactionId) this.saveBinding({ id: company.transactionId, stage: 'company' });
     window.location.assign(company.redirectUrl);
   }
 
@@ -549,7 +615,102 @@ export class SignIn {
     this.companyLookup++;
   }
 
-  /** Finishes the provider's return: stores the session and cleans the URL. */
+  private saveBinding(transaction: BindingTransaction): void {
+    sessionStorage.setItem(BINDING_KEY, JSON.stringify(transaction));
+  }
+
+  cancelBinding(): void {
+    sessionStorage.removeItem(BINDING_KEY);
+  }
+
+  private bindingFailed(): never {
+    this.cancelBinding();
+    throw new BindingFailed("This sign-in is not this browser's, or it has expired. Sign in again.");
+  }
+
+  private binding(): BindingTransaction | null {
+    if (!this.auth.mintBoundSignIn) return null;
+    const stored = sessionStorage.getItem(BINDING_KEY);
+    if (stored === null) return null;
+    try {
+      const t: BindingTransaction = JSON.parse(stored);
+      if (typeof t.id === 'string' && /^[A-Za-z0-9_-]{32,128}$/.test(t.id)
+        && ['company', 'link', 'personal', 'confirm'].includes(t.stage)
+        && (t.stage === 'company' ? t.companyReceipt === undefined : validReceipt(t.companyReceipt))
+        && (t.stage === 'confirm' ? validReceipt(t.personalReceipt) : t.personalReceipt === undefined)) return t;
+    } catch {
+      // An unreadable transaction cannot be continued.
+    }
+    return this.bindingFailed();
+  }
+
+  /** The stage this tab can resume after a redirect or reload. */
+  pendingBinding(): BindingStage | null {
+    return this.binding()?.stage ?? null;
+  }
+
+  async linkPersonal(providerIndex: number): Promise<void> {
+    const t = this.binding();
+    if (!t?.companyReceipt || t.personalReceipt) this.bindingFailed();
+    this.saveBinding({ ...t, stage: 'personal' });
+    const url = await this.auth.authorize(providerIndex, this.callbackUrl, { binding: true, transactionId: t.id });
+    if (this.binding()?.id === t.id) window.location.assign(url);
+  }
+
+  /** Both names come from kernel. Even on reload the page asks for its view. */
+  reviewBinding(): Promise<BindingView> {
+    return this.mintBinding(false, false);
+  }
+
+  async confirmBinding(): Promise<void> {
+    await this.mintBinding(true, false);
+  }
+
+  async skipBinding(): Promise<void> {
+    await this.mintBinding(true, true);
+  }
+
+  private async mintBinding(confirm: boolean, skipPersonal: boolean): Promise<BindingView> {
+    const t = this.binding();
+    const personalReceipt = skipPersonal ? '' : t?.personalReceipt ?? '';
+    if (!this.auth.mintBoundSignIn || !t?.companyReceipt || (!skipPersonal && !personalReceipt)) this.bindingFailed();
+    try {
+      const { view, session } = await this.auth.mintBoundSignIn({
+        transactionId: t.id, companyReceipt: t.companyReceipt, personalReceipt, confirm, skipPersonal,
+      });
+      if (this.binding()?.id !== t.id) throw new Error('This sign-in is no longer pending. Sign in again.');
+      if (confirm) {
+        if (!session?.refreshToken || !session.accessToken) throw new Error('The company sign-in returned no session. Sign in again.');
+        this.startSession(session);
+        this.cancelBinding();
+      }
+      return view;
+    } catch (err) {
+      if (this.binding()?.id === t.id) this.cancelBinding();
+      throw new BindingFailed(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  private async completeBinding(leg: BindingLeg): Promise<never> {
+    const t = this.binding();
+    if (!t || leg.transactionId !== t.id || !validReceipt(leg.receipt)) this.bindingFailed();
+    if (t.stage === 'company') {
+      this.saveBinding({ id: t.id, stage: 'link', companyReceipt: leg.receipt });
+      throw new LinkPersonalNeeded(leg.view);
+    }
+    if (t.stage !== 'personal') this.bindingFailed();
+    this.saveBinding({ ...t, stage: 'confirm', personalReceipt: leg.receipt });
+    throw new BindingConfirmNeeded(await this.reviewBinding());
+  }
+
+  /** A new session starts in the tenant its first access token is for. */
+  private startSession(session: CallbackTokens): void {
+    const tenant = identityFromToken(session.accessToken).tenant;
+    this.tokens.setRefreshToken(session.refreshToken);
+    this.setActiveTenant(tenant);
+  }
+
+  /** Finishes the provider's return and cleans the URL before showing the next step. */
   async complete(search: string): Promise<void> {
     const params = new URLSearchParams(search);
     const error = params.get('error');
@@ -557,14 +718,14 @@ export class SignIn {
     const adding = sessionStorage.getItem(ADDING_KEY) !== null;
     sessionStorage.removeItem(ADDING_KEY);
     const minted = await this.auth.mintCallbackTokens(params.get('code') ?? '', params.get('state') ?? '');
-    const refresh = minted.refreshToken;
     history.replaceState(null, '', window.location.pathname);
+    if (minted.bindingPending) return this.completeBinding(minted);
+    if (this.auth.mintBoundSignIn) this.cancelBinding();
+    const refresh = minted.refreshToken;
     const current = this.tokens.getRefreshToken();
     if (!adding || !this.merger || !current) {
       sessionStorage.removeItem(STEP_UP_KEY);
-      this.tokens.setRefreshToken(refresh);
-      // A new session starts in the tenant its first access token is for.
-      this.setActiveTenant(identityFromToken(minted.accessToken).tenant);
+      this.startSession(minted);
       return;
     }
     // Adding: the session (still the current credential, which is also what
@@ -617,6 +778,7 @@ export class SignIn {
 
   /** Forgets the session here. */
   private forget(): void {
+    this.cancelBinding();
     this.tokens.clear();
     this.forgetCompany();
     localStorage.removeItem(TENANT_KEY);
