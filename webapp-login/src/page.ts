@@ -240,7 +240,7 @@ export function mountSignIn(container: HTMLElement, signIn: SignIn, brand: Brand
       return;
     }
     render(providerButtons(providers, brand.providerLabel ?? ((p: Provider) => `Continue with ${p.name}`), 'p')
-      + (custom ? `<button class="tp-provider" data-tp="custom"><span class="tp-icon">${BUILDING}</span>Custom: your company's sign-in</button>` : '')
+      + (custom ? `<button class="tp-provider" data-tp="custom"><span class="tp-icon">${BUILDING}</span>Company sign-in</button>` : '')
       + errorLine);
     onProvider(providers, 'p', brand.providerPendingLabel ?? ((p: Provider) => `Signing in with ${p.name}…`), (i) => signIn.start(i));
     container.querySelector('[data-tp="custom"]')?.addEventListener('click', () => showCompany());

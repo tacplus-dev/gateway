@@ -9,7 +9,7 @@ Sign-in for a tacplus fleet's web app, as a library. Two layers:
   model stays its own.
 - Signed out (#19): the page offers Apple, Google and Microsoft (`startProviders()`: the first
   provider of each kind ListProviders lists, matched by name; a kind the fleet lacks is left
-  out) and Custom, and never asks for an email. Custom is offered when the consumer's
+  out) and Company sign-in (Custom in the code), and never asks for an email. Custom is offered when the consumer's
   `LoginAuth` has `authorizeSignInDomain` (over `oauth.Auth.AuthorizeSignInDomain`): the person
   types their company's domain, `lookUpCompany` refuses what is not a domain on the page
   (`InvalidDomain`, no call), oauth looks it up, and a registered one's IdP host (the redirect

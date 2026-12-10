@@ -344,6 +344,9 @@ test('signed out, the page offers exactly Apple, Google, Microsoft and Custom', 
   const c = await mountOauth(oauth);
   assert.deepEqual(labels(c, 'p'), ['Continue with Google', 'Continue with Apple', 'Continue with Microsoft']);
   assert.equal(buttons(c, 'custom').length, 1);
+  // Jody (gateway#19, 2026-12-10): the fourth choice reads "Company sign-in";
+  // a tenant's own provider (the Okta here) is reached through it.
+  assert.equal(buttons(c, 'custom')[0].textContent, 'Company sign-in');
   assert.equal(c.querySelectorAll('button').length, 4, 'nothing else to click');
   assert.equal(c.querySelectorAll('input').length, 0, 'no field until Custom');
 });
