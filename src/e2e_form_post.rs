@@ -89,6 +89,13 @@ impl Auth for AuthStandIn {
         Err(unused())
     }
 
+    async fn mint_bound_sign_in(
+        &self,
+        _: tonic::Request<oauth_pb::BoundSignInRequest>,
+    ) -> Result<tonic::Response<oauth_pb::BoundSignInResponse>, tonic::Status> {
+        Err(unused())
+    }
+
     async fn mint_callback_tokens(
         &self,
         _: tonic::Request<oauth_pb::CallbackRequest>,
