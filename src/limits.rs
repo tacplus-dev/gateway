@@ -364,6 +364,28 @@ mod tests {
         );
     }
 
+    /// The sign-in page's company lookup and binding step (#19) are public
+    /// oauth routes like the rest: the generic proxy forwards them, and each
+    /// address's calls to them count against its sign-in budget.
+    #[test]
+    fn the_company_sign_in_and_binding_step_are_limited() {
+        let limit = SignInLimit::with_limiter(RateLimiter::new(0.001, 1.0));
+        for path in [
+            "/oauth/Auth/AuthorizeSignInDomain",
+            "/oauth.Auth/AuthorizeSignInDomain",
+            "/oauth/Auth/MintBoundSignIn",
+            "/oauth.Auth/MintBoundSignIn",
+        ] {
+            assert!(limit.paths.contains(path), "{path} must be limited");
+        }
+        let caller = [203, 0, 113, 9];
+        assert!(limit.refusal(&sign_in_request("/oauth/Auth/MintBoundSignIn", caller, false)).is_none());
+        assert!(
+            limit.refusal(&sign_in_request("/oauth.Auth/MintBoundSignIn", caller, true)).is_some(),
+            "a binding call past the burst is refused"
+        );
+    }
+
     /// Only oauth's public routes are limited: an authenticated oauth route and
     /// any other service's route are not, however many times one address calls.
     #[test]
