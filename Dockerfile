@@ -61,12 +61,12 @@ LABEL org.opencontainers.image.authors="Jody Scott <jody@thescottsweb.com>" \
 # libzstd1 deb13u1 and OpenSSL 3.5.10-1~deb13u1), fail the build below the
 # fixed versions (#38, #75, #107), and drop what apt and dpkg write that would
 # date the image (lists, caches, logs). Move the digest once the tag carries them.
-RUN printf 'deb [check-valid-until=no] http://snapshot.debian.org/archive/%s/20261206T000000Z/ %s main\n' \
+RUN printf 'deb [check-valid-until=no] http://snapshot.debian.org/archive/%s/20261210T000000Z/ %s main\n' \
       debian trixie debian trixie-updates debian-security trixie-security > /tmp/snapshot.list \
  && apt="apt-get -qq -o Dir::Etc::SourceList=/tmp/snapshot.list -o Dir::Etc::SourceParts=/nonexistent -o Acquire::Retries=3" \
  && $apt update \
  && DEBIAN_FRONTEND=noninteractive $apt upgrade -y --no-install-recommends \
- && for floor in zlib1g=1:1.3.dfsg+really1.3.1-1+deb13u1 libc6=2.41-12+deb13u5 libzstd1=1.5.7+dfsg-1+deb13u1 libssl3t64=3.5.10-1~deb13u1 openssl-provider-legacy=3.5.10-1~deb13u1; do \
+ && for floor in zlib1g=1:1.3.dfsg+really1.3.1-1+deb13u1 libc6=2.41-12+deb13u6 libzstd1=1.5.7+dfsg-1+deb13u1 libssl3t64=3.5.10-1~deb13u1 openssl-provider-legacy=3.5.10-1~deb13u1; do \
       have="$(dpkg-query -W -f='${Version}' "${floor%%=*}")"; \
       dpkg --compare-versions "$have" ge "${floor#*=}" \
         || { echo "${floor%%=*} $have is older than ${floor#*=} (#38, #75, #107)" >&2; exit 1; }; \

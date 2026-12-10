@@ -32,7 +32,7 @@ gates:
   test "$user" = "65532:65532" || { echo "Dockerfile: the last USER must be 65532:65532, not '${user:-root}'" >&2; exit 1; }
   # Its stage takes the Debian fixes the base tag lags by weeks, from a dated snapshot, and fails the build below the floors (#38, #75, #107).
   stage="$(awk 'toupper($1) == "FROM" { s = "" } { s = s $0 "\n" } END { printf "%s", s }' Dockerfile)"
-  for want in 'http://snapshot.debian.org/archive/' 'upgrade -y' 'zlib1g=1:1.3.dfsg+really1.3.1-1+deb13u1' 'libc6=2.41-12+deb13u5' 'libzstd1=1.5.7+dfsg-1+deb13u1' 'libssl3t64=3.5.10-1~deb13u1' 'openssl-provider-legacy=3.5.10-1~deb13u1'; do
+  for want in 'http://snapshot.debian.org/archive/' 'upgrade -y' 'zlib1g=1:1.3.dfsg+really1.3.1-1+deb13u1' 'libc6=2.41-12+deb13u6' 'libzstd1=1.5.7+dfsg-1+deb13u1' 'libssl3t64=3.5.10-1~deb13u1' 'openssl-provider-legacy=3.5.10-1~deb13u1'; do
     grep -qF -e "$want" <<<"$stage" || { echo "Dockerfile: the release stage's apt step must hold '$want' (#38, #75)" >&2; exit 1; }
   done
   # The image is built of the commit and what the gates build, for each of its
