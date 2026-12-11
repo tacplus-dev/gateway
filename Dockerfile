@@ -23,9 +23,9 @@
 # on gRPC health. It comes from a pinned launcher release, each binary's sha256
 # from that release's checksums.txt: the build fails on any other binary. To move
 # it, change the version and both checksums together (#75, looper#287).
-ARG LAUNCHER_VERSION=v0.1.0
-ARG LAUNCHER_SHA256_amd64=903693ab56879b5a5b54779c3e20efa3ddd5f1269fb0c2274882befb7df69e0f
-ARG LAUNCHER_SHA256_arm64=f07933da11e08812afa87d814ecbd187087f20c2af7f62d0c1d356754643ec16
+ARG LAUNCHER_VERSION=v0.1.1
+ARG LAUNCHER_SHA256_amd64=f1c6685461b798eb5fc438e87db1012afccef77256d40bd8879078881a6c1a88
+ARG LAUNCHER_SHA256_arm64=34a6a263673fd53f7c55a0520068b0f218a6b8c35bcb6d18fa949808e01c3119
 
 # Both binaries are fetched and checked in one stage, and the final stage copies
 # its platform's.
