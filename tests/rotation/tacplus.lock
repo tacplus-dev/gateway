@@ -1,5 +1,5 @@
 # The tacplus release and build image every build of this repository runs, exactly.
 # Written by `tacplus pin`; move it with `tacplus pin`, in a commit. A build never moves it.
 tacplus: main
-commit: 7fcf10b4c43aa659d697d500c30bdba483c08240
+commit: b02000fea34400ce3d38a4d10ff01c3149d92b18
 build_image: ghcr.io/tacplus-dev/tacplus/build:20261211-b087e16@sha256:1611a1018972499edf7c8e073ab077b85cf08573a15836e2c22b94c0b5f7f034
