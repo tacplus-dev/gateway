@@ -68,3 +68,4 @@ Append-only: add entries at the end, never edit or remove one (CI enforces it). 
 - 2026-12-11 project looper: launcher v0.1.0 → v0.1.1 (launcher 50b47a5: go1.27.5, x/net 0.64.0; v0.1.0 carried go1.27.4's GO-2026-7037/7038/7039/7049/7051/7052; tacplus#1169)
 - 2026-12-11 project looper: tacplus pin → main 6c553eec, tacplus's release commit (same compiler as d235a070; D4 matches records by exact commit; tacplus#1169)
 - 2026-12-11 project looper: tacplus pin → main 7fcf10b4, the rustls 0.23.49 builder fix (D4 matches records by exact commit; tacplus#1169)
+- 2026-12-11 project looper child: tacplus.yaml declares `fleet-built: true`: a fleet builds gateway from its locked commit against its merged protos and never runs its release image, since it dispatches to every service's surface (grpc-servers: all), and tacplus fleet gateway builds its image (#102, tacplus-dev/tacplus#1038; the registry carries the same fact, tacplus-dev/registry#29)
