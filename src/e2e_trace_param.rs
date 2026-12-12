@@ -45,7 +45,7 @@ use gateway_servicemanager::SpiffeServerCertVerifier;
 use gateway_x509::x509::{ImmutableCertChain, X509KeyUsage};
 use oauth_pb::auth_server::{Auth, AuthServer};
 
-use crate::auth::tests::{expired_trace_token, jwk_for, trace_token};
+use crate::auth::tests::{expired_trace_token, jwk_for, signed_trace_token, trace_claims, trace_token};
 use crate::auth::GatewayAuth;
 use crate::health::{HealthWatcher, ServiceEndpoint};
 use crate::proxy_grpc::ProxyState;
@@ -415,6 +415,20 @@ async fn a_verified_trace_token_traces_its_request_and_nobody_elses() {
     assert_eq!(gw.eventbus.arrived().len(), traced, "and produces no event");
 }
 
+/// Even with kernel's signature, a token carrying a malformed trace id is
+/// dropped. Authorize reaches the backend untraced and publishes no event.
+#[tokio::test]
+async fn a_signed_token_whose_trace_id_is_malformed_is_dropped() {
+    let kernel = keys::generate_ed25519_key().expect("kernel key");
+    let gw = gateway(&kernel).await;
+    let token = trace_token(&kernel, "Zk3-_q9TmW0xR7vB2nL8c");
+
+    let response = authorize(&gw.router, Some(&format!("trace_id={token}")), request(None)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(*gw.oauth.authorize.lock().unwrap(), vec![String::new()]);
+    assert!(gw.eventbus.arrived().is_empty(), "an untraced request publishes no event");
+}
+
 /// The edge's hop reaches eventbus, request and response, on the token's
 /// trace, each carrying who the gateway proxied for: the caller's tid and
 /// compact subject. A caller of no tenant (a person's login hop: Authorize
@@ -489,6 +503,33 @@ async fn the_edge_hop_reaches_eventbus_with_the_callers_tenant() {
     assert_eq!(gw.eventbus.dropped.total(), 0);
 }
 
+/// A caller can attach to a trace scoped to another tenant. Both the request
+/// and response events carry the caller's own tid.
+#[tokio::test]
+async fn another_tenants_caller_attaching_publishes_its_own_tid() {
+    const OTHER_TID: &str = "b3n8w2k5";
+    let kernel = keys::generate_ed25519_key().expect("kernel key");
+    let gw = gateway(&kernel).await;
+    let mut claims = trace_claims(TRACE, 0);
+    claims["scope"] = serde_json::json!(TID);
+    let token = signed_trace_token(&kernel, &claims);
+    let user = user_header(&kernel, OTHER_TID);
+
+    let response = broker_cli_auth(&gw.router, &user, &token, SESSION).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(*gw.oauth.cli.lock().unwrap(), vec![TRACE.to_string()]);
+    let hop = gw.eventbus.arrived();
+    assert_eq!(
+        hop.iter().map(|event| event.kind).collect::<Vec<_>>(),
+        vec![TraceEventKind::ExternalRequest as i32, TraceEventKind::ExternalResponse as i32],
+        "{hop:?}"
+    );
+    for event in hop {
+        assert_eq!(event.trace_id, TRACE);
+        assert_eq!(event.tid, OTHER_TID, "eventbus sees the caller's tenant: {event:?}");
+    }
+}
+
 /// An eventbus that takes nothing (its queue full) never fails the call or
 /// holds it up: the call is answered on its trace, and what the queue did not
 /// take is counted.
@@ -533,6 +574,42 @@ async fn a_body_naming_another_trace_is_refused() {
     let response = authorize(&gw.router, Some(&query), request(Some(TRACE))).await;
     assert_eq!(response.status(), StatusCode::OK, "the same trace twice is one trace");
     assert_eq!(*gw.oauth.authorize.lock().unwrap(), vec![TRACE.to_string()]);
+}
+
+/// A malformed body trace id is refused before Authorize reaches the backend.
+/// With or without a trace token, the refusal names the field and reason
+/// without echoing the value.
+#[tokio::test]
+async fn a_malformed_body_trace_id_is_refused_naming_the_reason() {
+    let kernel = keys::generate_ed25519_key().expect("kernel key");
+    let gw = gateway(&kernel).await;
+    let query = format!("trace_id={}", trace_token(&kernel, TRACE));
+
+    for (value, reason) in [
+        ("Zk3-_q9TmW0xR7vB2nL8c", "wrong length"),
+        ("Zk3+_q9TmW0xR7vB2nL8cY", "invalid character"),
+        ("AAAAAAAAAAAAAAAAAAAAAA", "low entropy"),
+        ("ABCDEFGHIJKLMNOPQRSTUV", "low entropy"),
+    ] {
+        for query in [None, Some(query.as_str())] {
+            let response = authorize(&gw.router, query, request(Some(value))).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{reason}");
+            assert_eq!(
+                response.headers().get("grpc-status").and_then(|v| v.to_str().ok()),
+                Some("3"),
+                "INVALID_ARGUMENT"
+            );
+            let refusal = text(response).await;
+            assert!(refusal.contains("trace_id"), "{refusal}");
+            assert!(
+                refusal.contains(reason)
+                    || (query.is_some() && refusal.contains(crate::trace_param::MISMATCH)),
+                "{refusal}"
+            );
+            assert!(!refusal.contains(value), "{refusal}");
+        }
+    }
+    assert!(gw.oauth.authorize.lock().unwrap().is_empty(), "nothing is forwarded");
 }
 
 /// A value that is not a trace token is refused, naming `trace_id` and never
