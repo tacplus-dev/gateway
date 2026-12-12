@@ -16,6 +16,8 @@
 //!   echoing it.
 //! - A token that does not verify (another key, expired, another audience) is
 //!   dropped silently: the request goes on untraced.
+//! - A malformed body trace id on a Mint request is refused with the generated
+//!   field validation reason, even when the caller supplies no trace token.
 //! - A body whose field 200 already names another trace is refused,
 //!   `400` / `INVALID_ARGUMENT`: one trace per request, never a guess.
 //!
@@ -27,6 +29,7 @@
 use axum::extract::Request;
 use axum::middleware::Next;
 use axum::response::Response;
+use gateway_model::types::sys::trace::trace::TraceRequest;
 use http::header::REFERRER_POLICY;
 use http::uri::PathAndQuery;
 use http::{HeaderValue, Uri};
@@ -158,6 +161,13 @@ pub fn attach(message: Vec<u8>, trace: Option<&str>) -> Result<Vec<u8>, tonic::S
 /// `attach` for a request the gateway decodes itself (the Mint fronts): its
 /// `trace_id` field.
 pub fn attach_field(field: &mut String, trace: Option<&str>) -> Result<(), tonic::Status> {
+    TraceRequest {
+        trace_id: field.clone(),
+        ..Default::default()
+    }
+    .validate()
+    .map_err(tonic::Status::invalid_argument)?;
+
     match trace {
         None => Ok(()),
         Some(trace) if field.is_empty() => {
@@ -250,5 +260,24 @@ mod tests {
         let mut untouched = String::new();
         attach_field(&mut untouched, None).expect("no trace");
         assert!(untouched.is_empty());
+    }
+
+    #[test]
+    fn attach_field_refuses_a_malformed_body_with_or_without_a_token() {
+        for trace in [None, Some(TRACE)] {
+            let mut field = "AAAAAAAAAAAAAAAAAAAAAA".to_string();
+            let refused = attach_field(&mut field, trace).expect_err("low entropy");
+            assert_eq!(refused.code(), tonic::Code::InvalidArgument);
+            assert_eq!(refused.message(), "field trace_id: low entropy");
+        }
+    }
+
+    #[test]
+    fn attach_field_preserves_an_empty_or_valid_body_trace_id_without_a_token() {
+        for value in ["", TRACE] {
+            let mut field = value.to_string();
+            attach_field(&mut field, None).expect("valid without a token");
+            assert_eq!(field, value);
+        }
     }
 }

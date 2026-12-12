@@ -138,17 +138,19 @@ impl Mint for GatewayMintService
 
     async fn mint_token(
         &self,
-        request: tonic::Request<TokenMintRequest>,
+        mut request: tonic::Request<TokenMintRequest>,
     ) -> Result<tonic::Response<TokenMintResponse>, tonic::Status> {
         // TokenMint is proxied to kernel.Mint (the sole token authority).
+        crate::trace_param::attach_field(&mut request.get_mut().trace_id, None)?;
         self.minter.mint_token(request).await
     }
 
     async fn mint_x509_cert(
         &self,
-        request: tonic::Request<X509MintRequest>,
+        mut request: tonic::Request<X509MintRequest>,
     ) -> Result<tonic::Response<X509CertChain>, tonic::Status> {
         // X509Mint is proxied to kernel.Mint (the sole cert signing authority).
+        crate::trace_param::attach_field(&mut request.get_mut().trace_id, None)?;
         self.minter.mint_x509_cert(request).await
     }
 

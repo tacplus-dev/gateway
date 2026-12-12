@@ -186,7 +186,11 @@ fn rest_router(minter: Arc<dyn KernelMinter>) -> axum::Router {
     }))
 }
 
-async fn post_json(router: axum::Router, path: &str, body: serde_json::Value) -> StatusCode {
+async fn post_json(
+    router: axum::Router,
+    path: &str,
+    body: serde_json::Value,
+) -> axum::response::Response {
     router
         .oneshot(
             Request::post(path)
@@ -196,7 +200,6 @@ async fn post_json(router: axum::Router, path: &str, body: serde_json::Value) ->
         )
         .await
         .expect("router answers")
-        .status()
 }
 
 // ── the runs ────────────────────────────────────────────────────────────────
@@ -260,14 +263,14 @@ async fn rest_mint_token_carries_the_trace_id_to_kernel() {
     let backend = Arc::new(KernelStandIn::default());
     let router = rest_router(spawn_kernel(backend.clone()).await);
 
-    let status = post_json(
+    let response = post_json(
         router,
         "/gateway/Mint/MintToken",
         serde_json::json!({"aud": "kernel", "traceId": TRACE_ID}),
     )
     .await;
 
-    assert_eq!(status, StatusCode::OK, "REST MintToken must reach kernel");
+    assert_eq!(response.status(), StatusCode::OK, "REST MintToken must reach kernel");
     assert_eq!(
         *backend.mint_token.lock().expect("seen"),
         vec![TRACE_ID.to_string()],
@@ -281,17 +284,47 @@ async fn rest_mint_x509_cert_carries_the_trace_id_to_kernel() {
     let backend = Arc::new(KernelStandIn::default());
     let router = rest_router(spawn_kernel(backend.clone()).await);
 
-    let status = post_json(
+    let response = post_json(
         router,
         "/gateway/Mint/MintX509Cert",
         serde_json::json!({"aud": "kernel", "traceId": TRACE_ID}),
     )
     .await;
 
-    assert_eq!(status, StatusCode::OK, "REST MintX509Cert must reach kernel");
+    assert_eq!(response.status(), StatusCode::OK, "REST MintX509Cert must reach kernel");
     assert_eq!(
         *backend.mint_x509_cert.lock().expect("seen"),
         vec![TRACE_ID.to_string()],
         "kernel's MintX509Cert must receive the trace_id of the REST body"
     );
+}
+
+/// Without a query token, REST MintToken still refuses a malformed body
+/// trace id before calling kernel. The refusal gives the reason without
+/// repeating the value.
+#[tokio::test]
+async fn rest_mint_token_refuses_a_malformed_body_trace_id() {
+    let backend = Arc::new(KernelStandIn::default());
+    let router = rest_router(spawn_kernel(backend.clone()).await);
+
+    for (value, reason) in [
+        ("Zk3-_q9TmW0xR7vB2nL8c", "wrong length"),
+        ("Zk3+_q9TmW0xR7vB2nL8cY", "invalid character"),
+        ("AAAAAAAAAAAAAAAAAAAAAA", "low entropy"),
+    ] {
+        let response = post_json(
+            router.clone(),
+            "/gateway/Mint/MintToken",
+            serde_json::json!({"aud": "kernel", "traceId": value}),
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{reason}");
+        assert_eq!(response.headers()["grpc-status"], "3", "INVALID_ARGUMENT");
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20).await.expect("body");
+        let refusal: serde_json::Value = serde_json::from_slice(&body).expect("JSON refusal");
+        assert_eq!(refusal["error"], format!("field trace_id: {reason}"));
+        assert!(!refusal.to_string().contains(value), "{refusal}");
+    }
+    assert!(backend.mint_token.lock().expect("seen").is_empty(), "nothing reaches kernel");
 }
