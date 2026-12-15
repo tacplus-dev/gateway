@@ -94,6 +94,28 @@ function reloaded(cred: string, firstTenant: string) {
   return { signIn: new SignIn(authReturning(cred, firstTenant), tokens, 'https://fleet.example/'), tokens };
 }
 
+test('a canceled signed-out callback clears the URL without minting', async () => {
+  const replacements: unknown[][] = [];
+  history.replaceState = (...args) => { replacements.push(args); };
+  const tokens = new FakeTokens(local);
+  const auth = authReturning(credential(ALPHA), ALPHA);
+  let mints = 0;
+  const signIn = new SignIn({
+    ...auth,
+    async mintCallbackTokens(code, state) {
+      mints++;
+      return auth.mintCallbackTokens(code, state);
+    },
+  }, tokens, 'https://fleet.example/');
+
+  await assert.rejects(signIn.complete('?error=access_denied&error_description=private+provider+detail'), {
+    message: 'Sign-in was canceled. Go back and try again.',
+  });
+  assert.deepEqual(replacements, [[null, '', '/']]);
+  assert.equal(mints, 0);
+  assert.equal(tokens.getRefreshToken(), null);
+});
+
 test('an org sign-in is active in the org, and a refresh names it', async () => {
   const cred = credential(ALPHA, PEOPLE);
   const { signIn, tokens } = await signedIn(cred, ALPHA);
@@ -477,6 +499,17 @@ class FakeDomains {
 
 const ACME_IDP = 'https://login.acme.example:8443/oauth2/authorize?client_id=c&state=s';
 
+test('an automatic tenant domain is sent whole, never parsed as a tenant id', async () => {
+  const domain = 't7sample.tenants.example';
+  const fake = new FakeDomains({ [domain]: ACME_IDP });
+  const signIn = fake.signIn();
+  await signIn.lookUpCompany(' T7SAMPLE.Tenants.Example. ');
+  assert.deepEqual(fake.asked, [[domain, 'https://fleet.example/']]);
+  assert.deepEqual(fake.sent, []);
+  await signIn.continueWithCompany();
+  assert.deepEqual(fake.sent, [ACME_IDP]);
+});
+
 test('a registered domain answers its IdP host, and the browser goes nowhere until continue', async () => {
   const fake = new FakeDomains({ 'acme.example': ACME_IDP });
   const signIn = fake.signIn();
@@ -640,6 +673,52 @@ test('remembering another company replaces the first one', async () => {
 const BINDING_KEY = 'tp-login-binding';
 const CALLBACK = 'https://fleet.example/';
 const RETURN = '?code=c&state=s';
+
+// The fleet chooses the tenant. Both providers can return a tenant or a personal session.
+const google = { name: 'Google', providerIndex: 4 };
+const microsoft = { name: 'Microsoft', providerIndex: 7 };
+for (const [provider, idpId, companyTenant] of [
+  [google, 'google', ALPHA],
+  [microsoft, 'microsoft', BETA],
+] as const) {
+  for (const tenant of [companyTenant, PEOPLE]) {
+    test(`${provider.name} mints in the fleet-returned tenant ${tenant} after reload`, async () => {
+      const tokens = new FakeTokens(local);
+      const proofTenants = tenant === PEOPLE ? [PEOPLE] : [tenant, PEOPLE];
+      const response = authReturning(credentialOf([idpId, ...proofTenants]), tenant);
+      const auth: LoginAuth = {
+        ...response,
+        async listProviders() { return [microsoft, google]; },
+        async authorize(index, callbackUrl) {
+          assert.equal(index, provider.providerIndex);
+          assert.equal(callbackUrl, CALLBACK);
+          return `https://${idpId}.example/authorize`;
+        },
+        async mintCallbackTokens(code, state) {
+          assert.deepEqual([code, state], ['c', 's']);
+          return response.mintCallbackTokens(code, state);
+        },
+      };
+      const redirects: string[] = [];
+      window.location.assign = (url) => { redirects.push(String(url)); };
+      const signIn = new SignIn(auth, tokens, CALLBACK);
+      const choice = (await signIn.startProviders()).find((p) => p.name === provider.name);
+      assert.ok(choice);
+      await signIn.start(choice.providerIndex);
+      assert.deepEqual(redirects, [`https://${idpId}.example/authorize`]);
+
+      const returned = new SignIn(auth, tokens, CALLBACK);
+      await returned.complete(RETURN);
+      assert.deepEqual(signedInWith(tokens.getRefreshToken()).map((proof) => proof.idpId), [idpId]);
+      assert.equal(returned.activeTenant(), tenant);
+
+      const nextTokens = new FakeTokens(local);
+      assert.equal((await new SignIn(auth, nextTokens, CALLBACK).current())?.tenant, tenant);
+      assert.deepEqual(nextTokens.requests, [tenant]);
+    });
+  }
+}
+
 const companyView = { tenant: ALPHA, companyEmail: 'p@acme.example', personalIdpId: '', personalEmail: '', personalHasAccount: false };
 const both = { ...companyView, personalIdpId: 'apple', personalEmail: 'p@home.example', personalHasAccount: true };
 const session = { refreshToken: credential(ALPHA, PEOPLE), accessToken: accessToken(ALPHA) };
@@ -804,6 +883,37 @@ test('signing out forgets the binding in this tab', async () => {
   sessionStorage.setItem(BINDING_KEY, JSON.stringify({ id: 'x'.repeat(43), stage: 'company' }));
   await signIn.signOut();
   assert.equal(sessionStorage.length, 0);
+});
+
+for (const canceled of [false, true]) {
+  test(`a ${canceled ? 'canceled' : 'denied'} company callback clears the first leg and its URL`, async () => {
+    const { signIn, begin, auth, tokens } = bindingFleet();
+    const urls: unknown[] = [];
+    history.replaceState = (_data, _unused, url) => { urls.push(url); };
+    let calls = 0;
+    auth.mintCallbackTokens = async () => {
+      calls++;
+      throw Object.assign(new Error('private detail'), { code: 7 });
+    };
+    await begin();
+    await assert.rejects(signIn.complete(canceled ? '?error=access_denied&state=s' : RETURN),
+      (e) => e instanceof flow.SignInRefused && !e.message.includes('private detail'));
+    assert.equal(calls, canceled ? 0 : 1);
+    assert.deepEqual(urls, ['/']);
+    assert.equal(storedBinding(), null);
+    assert.equal(tokens.getRefreshToken(), null);
+  });
+}
+
+test('a denied personal link return keeps its company receipt', async () => {
+  const { signIn, company, auth } = bindingFleet();
+  await company();
+  await signIn.linkPersonal(1);
+  const previous = storedBinding();
+  const denied = Object.assign(new Error('personal leg'), { code: 7 });
+  auth.mintCallbackTokens = async () => { throw denied; };
+  await assert.rejects(signIn.complete(RETURN), (e) => e === denied);
+  assert.deepEqual(storedBinding(), previous);
 });
 
 test('an already bound company signs in directly and forgets the transaction', async () => {

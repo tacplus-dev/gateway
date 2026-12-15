@@ -455,7 +455,7 @@ const TENANT_KEY = 'tp-login-tenant';
 /** The company domain the person chose to remember on this device: the domain
  * only, never its IdP's URL or host, which every use looks up again. */
 const COMPANY_KEY = 'tp-login-company';
-/** The gRPC status kernel refuses an unvouched tenant with, as W2SError.code carries it. */
+/** The gRPC status carried by W2SError.code for a denied sign-in or tenant mint. */
 const PERMISSION_DENIED = 7;
 
 /** Who is signed in, as the access token says. */
@@ -897,7 +897,24 @@ export class SignIn {
     if (waiting?.stage === 'reauth') return this.completeReauth(params, waiting);
     const adding = sessionStorage.getItem(ADDING_KEY) !== null;
     sessionStorage.removeItem(ADDING_KEY);
-    const minted = await this.mintReturn(params);
+    // Domain sign-in starts a company transaction before OAuth knows
+    // whether a link is needed. At this stage there is no receipt to keep.
+    const initialSignIn = () => !waiting && !adding && !this.tokens.getRefreshToken()
+      && (sessionStorage.getItem(BINDING_KEY) === null || this.pendingBinding() === 'company');
+    if (params.get('error') === 'access_denied' && initialSignIn()) {
+      this.cancelBinding();
+      history.replaceState(null, '', window.location.pathname);
+      throw new SignInRefused(null, 'Sign-in was canceled. Go back and try again.');
+    }
+    const minted = await this.mintReturn(params).catch((err: unknown) => {
+      // An ordinary sign-in can be denied by the routed tenant's sign-in settings.
+      if (err instanceof Error && 'code' in err && err.code === PERMISSION_DENIED && initialSignIn()) {
+        this.cancelBinding();
+        history.replaceState(null, '', window.location.pathname);
+        throw refusalOf(err);
+      }
+      throw err;
+    });
     history.replaceState(null, '', window.location.pathname);
     if (minted.bindingPending) return this.completeBinding(minted);
     if (this.auth.mintBoundSignIn) this.cancelBinding();

@@ -153,9 +153,11 @@ export function mountSignIn(container: HTMLElement, signIn: SignIn, brand: Brand
       brand.onSignedIn(me, () => signIn.signOut().then(run));
       return;
     }
-    // The person's account, when the app manages it: their linked sign-ins
-    // and memberships. Like the apps, a list that cannot be read is left out.
-    const linked = signIn.canManageAccount()
+    // A tenant-only refresh token has no person proofs. Keep the tenant
+    // and its apps available without asking kernel for a person account.
+    const proofs = signIn.signedInWith();
+    const manageAccount = proofs.length > 0 && signIn.canManageAccount();
+    const linked = manageAccount
       ? await signIn.linkedAccounts().catch(() => null)
       : null;
     // A membership no sign-in of the session vouches for is switched to all
@@ -166,9 +168,9 @@ export function mountSignIn(container: HTMLElement, signIn: SignIn, brand: Brand
       : `<li>${escape(t)}<button class="tp-secondary" data-tp="switch" data-t="${escape(t)}">Switch</button></li>`).join('');
     // Per provider: one the session holds is signed out of (every sign-in with
     // it), one it does not is added.
-    const states = await signIn.providerStates();
+    const states = proofs.length ? await signIn.providerStates() : [];
     const held = new Map<string, string[]>();
-    for (const s of signIn.signedInWith()) held.set(s.idpId, [...(held.get(s.idpId) ?? []), s.email ?? s.idpId]);
+    for (const s of proofs) held.set(s.idpId, [...(held.get(s.idpId) ?? []), s.email ?? s.idpId]);
     const signins = [...held].map(([idpId, who]) => {
       const name = states.find((p) => p.held === idpId)?.provider.name ?? idpId;
       const out = signIn.canSignOutOfOne()
@@ -189,7 +191,7 @@ export function mountSignIn(container: HTMLElement, signIn: SignIn, brand: Brand
         ? '<span class="tp-here">this session</span>'
         : `<button class="tp-secondary" data-tp="unlink" data-idp="${escape(s.idpId)}" data-sub="${escape(s.subject)}">Remove</button>`}
       </li>`).join('');
-    const account = signIn.canManageAccount()
+    const account = manageAccount
       ? `${linkedRows ? `<h2>Linked accounts</h2><ul class="tp-linked">${linkedRows}</ul>` : ''}
         <button class="tp-secondary" data-tp="everywhere">Sign out everywhere</button>
         <button class="tp-danger" data-tp="delete">Delete account</button>`
