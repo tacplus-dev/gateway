@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use http::StatusCode;
@@ -20,6 +21,7 @@ use verified::VerifiedClaims;
 ///   - entitlements are checked against the **target** service
 #[derive(Clone)]
 pub struct GatewayAuth {
+    trace_disabled: Arc<AtomicBool>,
     jwk_cache: Arc<JwkCache>,
     /// When true, all C2S auth checks are bypassed. Requests are forwarded
     /// to backend services without token validation or entitlement checks.
@@ -29,8 +31,33 @@ pub struct GatewayAuth {
 }
 
 impl GatewayAuth {
+    pub fn set_trace_disabled(&self, disabled: bool) {
+        self.trace_disabled.store(disabled, Ordering::Relaxed);
+    }
+
+    pub fn trace_disabled(&self) -> bool {
+        self.trace_disabled.load(Ordering::Relaxed)
+    }
+
+    pub fn check_trace(&self, id: &str) -> Result<(), tonic::Status> {
+        if !id.is_empty() && self.trace_disabled() {
+            return Err(tonic::Status::permission_denied("tracing is disabled for this fleet"));
+        }
+        Ok(())
+    }
+
+    pub fn check_trace_frame(&self, bytes: &[u8]) -> Result<(), tonic::Status> {
+        if self.trace_disabled() {
+            let probe = <crate::proxy_grpc::TraceProbe as prost::Message>::decode(bytes)
+                .map_err(|_| tonic::Status::invalid_argument("invalid trace field"))?;
+            self.check_trace(&probe.trace_id)?;
+        }
+        Ok(())
+    }
+
     pub fn new(jwk_cache: Arc<JwkCache>, passthrough: bool) -> Self {
         Self {
+            trace_disabled: Arc::default(),
             jwk_cache,
             // The C2S bypass exists only in `dev-bypass` builds. The shipped
             // image's binary is the `cargo build --release` of `just gates`

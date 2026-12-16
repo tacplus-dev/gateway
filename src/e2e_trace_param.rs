@@ -73,6 +73,7 @@ const OTHER: &str = "nO0bQFINYxpW6itbcBpIaw";
 /// every other Auth method is unimplemented: nothing here calls one.
 #[derive(Clone, Default)]
 struct AuthStandIn {
+    disable_before_reply: Arc<Mutex<Option<Arc<GatewayAuth>>>>,
     authorize: Arc<Mutex<Vec<String>>>,
     cli: Arc<Mutex<Vec<String>>>,
 }
@@ -87,7 +88,7 @@ impl Auth for AuthStandIn {
         &self,
         _: tonic::Request<TraceRequest>,
     ) -> Result<tonic::Response<oauth_pb::ListProvidersResponse>, tonic::Status> {
-        Err(unused())
+        Ok(tonic::Response::new(Default::default()))
     }
 
     async fn authorize(
@@ -95,6 +96,9 @@ impl Auth for AuthStandIn {
         request: tonic::Request<oauth_pb::AuthorizeRequest>,
     ) -> Result<tonic::Response<oauth_pb::AuthorizeResponse>, tonic::Status> {
         self.authorize.lock().unwrap().push(request.into_inner().trace_id);
+        if let Some(auth) = self.disable_before_reply.lock().unwrap().take() {
+            auth.set_trace_disabled(true);
+        }
         Ok(tonic::Response::new(oauth_pb::AuthorizeResponse {
             redirect_url: "https://idp.trace-param-e2e.test/authorize".to_string(),
             ..Default::default()
@@ -193,6 +197,7 @@ fn unused_verifier() -> Arc<SpiffeServerCertVerifier> {
 /// Its JWK cache holds `kernel`'s key: the trace tokens and user tokens it
 /// signs are the kernel's.
 struct Gateway {
+    auth: Arc<GatewayAuth>,
     router: axum::Router,
     oauth: AuthStandIn,
     eventbus: EventbusStandIn,
@@ -252,22 +257,24 @@ async fn gateway_with_queue(kernel: &keys::ImmutableKey, queue: usize) -> Gatewa
     let dropped = Arc::new(Dropped::default());
     let trace_publisher =
         trace_publish::non_blocking(Arc::new(move |event| tx.try_send(event)), Arc::clone(&dropped));
+    let auth = Arc::new(GatewayAuth::new(
+        Arc::new(JwkCache::seeded(vec![jwk_for(kernel)])),
+        false,
+    ));
     let proxy = Arc::new(ProxyState {
         resolver: Arc::new(crate::resolver::Resolver::plaintext_backends(
             HealthWatcher::seeded(endpoints),
             unused_verifier(),
         )),
-        auth: Arc::new(GatewayAuth::new(
-            Arc::new(JwkCache::seeded(vec![jwk_for(kernel)])),
-            false,
-        )),
-        trace_publisher,
+        auth: Arc::clone(&auth),
+        trace_publisher: trace_publish::gated(Arc::clone(&auth), trace_publisher),
         trace_round: Box::new(Default::default),
         sessions: Default::default(),
     });
     let router = crate::e2e_stream_trace::rest_router(proxy)
         .layer(axum::middleware::from_fn(crate::trace_param::strip));
     Gateway {
+        auth,
         router,
         oauth,
         eventbus: EventbusStandIn {
@@ -723,4 +730,63 @@ async fn the_parameter_never_reaches_the_log() {
     for secret in [token.as_str(), stranger.as_str(), TRACE, OTHER, "trace_id="] {
         assert!(!logged.contains(secret), "{secret} is in the log: {logged}");
     }
+}
+
+#[tokio::test]
+async fn disabled_trace_refuses_query_and_body_without_publishing() {
+    let kernel = keys::generate_ed25519_key().expect("kernel key");
+    let gw = gateway(&kernel).await;
+    let query = format!("trace_id={}", trace_token(&kernel, TRACE));
+    gw.auth.set_trace_disabled(true);
+    let response = authorize(&gw.router, Some(&query), request(None)).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let response = authorize(&gw.router, None, request(Some(TRACE))).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert!(gw.oauth.authorize.lock().unwrap().is_empty());
+    let response = authorize(&gw.router, None, request(None)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(*gw.oauth.authorize.lock().unwrap(), vec![String::new()]);
+    assert!(gw.eventbus.arrived().is_empty());
+    gw.auth.set_trace_disabled(false);
+    assert_eq!(authorize(&gw.router, Some(&query), request(None)).await.status(), StatusCode::OK);
+    assert!(!gw.eventbus.arrived().is_empty());
+}
+
+#[tokio::test]
+async fn disabled_trace_reports_the_fleet_probe_denial() {
+    let kernel = keys::generate_ed25519_key().expect("kernel key");
+    let gw = gateway(&kernel).await;
+    gw.auth.set_trace_disabled(true);
+    for traced in [false, true] {
+        let body = if traced { serde_json::json!({"traceId": TRACE}) } else { serde_json::json!({}) };
+        let response = gw.router.clone().oneshot(
+            Request::post("/oauth/Auth/ListProviders")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(body.to_string())).expect("request"),
+        ).await.expect("reply");
+        if traced {
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            let body: serde_json::Value = serde_json::from_str(&text(response).await).expect("JSON");
+            assert_eq!(body["code"], 7);
+            assert_eq!(body["error"], "tracing is disabled for this fleet");
+        } else {
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+    }
+    assert!(gw.eventbus.arrived().is_empty());
+}
+
+#[tokio::test]
+async fn disabled_trace_suppresses_the_response_of_an_in_flight_request() {
+    let kernel = keys::generate_ed25519_key().expect("kernel key");
+    let gw = gateway(&kernel).await;
+    *gw.oauth.disable_before_reply.lock().unwrap() = Some(Arc::clone(&gw.auth));
+    let token = trace_token(&kernel, TRACE);
+    let response = authorize(&gw.router, Some(&format!("trace_id={token}")), request(None)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    text(response).await;
+    assert!(gw.auth.trace_disabled());
+    let events = gw.eventbus.arrived();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].kind, TraceEventKind::ExternalRequest as i32);
 }

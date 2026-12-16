@@ -475,6 +475,9 @@ pub(crate) async fn handle(
             return refuse(tonic::Code::DeadlineExceeded);
         }
     };
+    if let Err(status) = proxy.auth.check_trace_frame(&first_frame[5..]) {
+        return tonic_status_to_response(status);
+    }
     let first = match decode(&first_frame) {
         Ok(first) if first.opens_a_leg() => first,
         Ok(_) => {
@@ -641,11 +644,13 @@ async fn check(
     frame: &[u8],
     auth_header: Option<&str>,
 ) -> Result<(), tonic::Status> {
+    auth.check_trace_frame(&frame[5..])?;
     let envelope = decode(frame)?;
     if envelope.malformed() {
         return Err(tonic::Status::invalid_argument("malformed rotation envelope"));
     }
     let target_namespace = if envelope.is_message() {
+        auth.check_trace_frame(&envelope.payload)?;
         gateway_model::s2sm::proxy_dispatch::validate_request(plain_path, &envelope.payload)?;
         gateway_model::s2sm::proxy_dispatch::request_target_namespace(
             plain_path,

@@ -127,6 +127,10 @@ message Config {
   // Each hostname must also be in external_hostnames, and covered by
   // external_cert_pem, or browsers reject the cert.
   repeated WebBundle web_bundles = 14 [(spec.assert_max_size) = 16];
+
+  // Refuse inbound trace IDs and tokens, and suppress gateway trace events.
+  // This is independent of kernel trace_roles, which controls issuance and watches.
+  bool disable_trace_propagation = 15;
 }
 
 // WebBundle is one hostname's static bundle, a directory baked into the

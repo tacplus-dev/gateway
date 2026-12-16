@@ -165,8 +165,11 @@ fn auth() -> Arc<GatewayAuth> {
 }
 
 fn rest_router(minter: Arc<dyn KernelMinter>) -> axum::Router {
+    rest_router_with_auth(minter, auth())
+}
+
+fn rest_router_with_auth(minter: Arc<dyn KernelMinter>, auth: Arc<GatewayAuth>) -> axum::Router {
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let auth = auth();
     let proxy = Arc::new(ProxyState {
         resolver: Arc::new(crate::resolver::Resolver::plaintext_backends(
             HealthWatcher::seeded(HashMap::new()),
@@ -327,4 +330,38 @@ async fn rest_mint_token_refuses_a_malformed_body_trace_id() {
         assert!(!refusal.to_string().contains(value), "{refusal}");
     }
     assert!(backend.mint_token.lock().expect("seen").is_empty(), "nothing reaches kernel");
+}
+
+#[tokio::test]
+async fn disabled_trace_refuses_mint_on_both_transports_before_kernel() {
+    let backend = Arc::new(KernelStandIn::default());
+    let minter = spawn_kernel(backend.clone()).await;
+    let auth = auth();
+    auth.set_trace_disabled(true);
+    let service = GatewayMintService::new(
+        minter.clone(), auth.clone(), "https://gateway.example".to_string(), vec![],
+    );
+    let err = service.mint_token(tonic::Request::new(TokenMintRequest {
+        aud: "kernel".to_string(),
+        trace_id: TRACE_ID.to_string(),
+        ..Default::default()
+    })).await.expect_err("disabled");
+    assert_eq!(err.code(), tonic::Code::PermissionDenied);
+    let err = service.mint_x509_cert(tonic::Request::new(X509MintRequest {
+        aud: "kernel".to_string(),
+        trace_id: TRACE_ID.to_string(),
+        ..Default::default()
+    })).await.expect_err("disabled");
+    assert_eq!(err.code(), tonic::Code::PermissionDenied);
+    let router = rest_router_with_auth(minter, auth);
+    for method in ["MintToken", "MintX509Cert"] {
+        let response = post_json(
+            router.clone(),
+            &format!("/gateway/Mint/{method}"),
+            serde_json::json!({"aud": "kernel", "traceId": TRACE_ID}),
+        ).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+    assert!(backend.mint_token.lock().expect("seen").is_empty());
+    assert!(backend.mint_x509_cert.lock().expect("seen").is_empty());
 }

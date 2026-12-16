@@ -249,7 +249,11 @@ fn request_trace(
             tonic::Code::InvalidArgument as i32,
             trace_param::MALFORMED,
         )),
-        Some(TraceParam::Token(token)) => Ok(auth.trace_of(token)),
+        Some(TraceParam::Token(token)) => {
+            auth.check_trace(token)
+                .map_err(|s| grpc_json_error_response(s.code() as i32, s.message()))?;
+            Ok(auth.trace_of(token))
+        }
     }
 }
 
@@ -912,6 +916,9 @@ async fn dispatch_rotating_stream(
             Ok(b) => b,
             Err(refused) => return refused,
         };
+        if let Err(status) = state.auth.check_trace_frame(&proto_bytes) {
+            return grpc_json_error_response(status.code() as i32, status.message());
+        }
         match W2sLeg::open(&state.proxy, route, auth_header, request_id, "").await {
             Ok(leg) => {
                 leg.send_message(proto_bytes).await;
@@ -1637,6 +1644,8 @@ async fn ws_frame_to_proto(
     let proto_bytes = trace_param::attach(proto_bytes, trace)
         .map_err(|status| status.message().to_string())?;
 
+    state.auth.check_trace_frame(&proto_bytes)
+        .map_err(|status| status.message().to_string())?;
     gateway_model::s2sm::proxy_dispatch::validate_request(route.grpc_path, &proto_bytes)
         .map_err(|status| status.to_string())?;
 
@@ -1894,7 +1903,9 @@ async fn handle_mint(
                         .into_response()
                 }
             };
-            if let Err(status) = trace_param::attach_field(&mut req.trace_id, trace) {
+            if let Err(status) = trace_param::attach_field(&mut req.trace_id, trace)
+                .and_then(|_| state.auth.check_trace(&req.trace_id))
+            {
                 return grpc_json_error_response(status.code() as i32, status.message());
             }
             let grpc_req = rest_dispatch::with_metadata(req, auth_header, request_id);
@@ -1922,7 +1933,9 @@ async fn handle_mint(
                             .into_response()
                     }
                 };
-            if let Err(status) = trace_param::attach_field(&mut req.trace_id, trace) {
+            if let Err(status) = trace_param::attach_field(&mut req.trace_id, trace)
+                .and_then(|_| state.auth.check_trace(&req.trace_id))
+            {
                 return grpc_json_error_response(status.code() as i32, status.message());
             }
             let grpc_req = rest_dispatch::with_metadata(req, auth_header, request_id);

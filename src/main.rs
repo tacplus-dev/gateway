@@ -283,6 +283,22 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         auth_passthrough,
     ));
 
+    // on_change does not replay updates that arrived during startup. Seed
+    // from the generated cache after subscribing, serialized with callbacks
+    // so a newer watch update cannot be overwritten by the initial read.
+    {
+        let config = sm.state_clients().services().gateway_config_state().config();
+        let trace_auth = Arc::new(std::sync::Mutex::new(Arc::clone(&gateway_auth)));
+        let watch = Arc::clone(&trace_auth);
+        let initial = trace_auth.lock().unwrap();
+        config.on_change(Arc::new(move |value: &GatewayConfig| {
+            watch.lock().unwrap().set_trace_disabled(value.disable_trace_propagation);
+        }));
+        initial.set_trace_disabled(
+            config.get().as_ref().unwrap_or(&cfg).disable_trace_propagation,
+        );
+    }
+
     // Derive the public OIDC issuer URL from configured external_hostnames.
     // Kernel signs JWTs with `https://<host>` as `iss`; discovery must
     // advertise that exact value for external verifiers such as Anthropic WIF.
@@ -318,7 +334,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let proxy_state = Arc::new(proxy_grpc::ProxyState {
         resolver: Arc::clone(&resolver),
         auth: Arc::clone(&gateway_auth),
-        trace_publisher: Arc::clone(&trace_publisher),
+        trace_publisher: trace_publish::gated(Arc::clone(&gateway_auth), trace_publisher),
         trace_round: Box::new(move || sm_for_grpc_trace.trace_round()),
         sessions: Default::default(),
     });

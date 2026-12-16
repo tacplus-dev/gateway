@@ -487,6 +487,7 @@ fn validated_streaming_body(
 
                 if let Err(status) =
                     gateway_model::s2sm::proxy_dispatch::validate_request(&path, proto_bytes)
+                        .and_then(|_| auth.check_trace_frame(proto_bytes))
                 {
                     tracing::warn!(
                         path = %path,
@@ -674,10 +675,14 @@ async fn handle_inner(
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
 
-    // Check if this is a streaming RPC. Either direction of streaming must be
-    // treated as streaming so each incoming frame is validated and authorized
-    // before forwarding.
-    let is_streaming = route_info.server_streaming || route_info.client_streaming;
+    // A server stream has one request. When tracing is disabled, validate it
+    // before dialing so a refusal reaches the caller as PermissionDenied,
+    // not as a transport failure from the outbound body. Replies still stream.
+    // Client streams must keep validating each frame as it arrives.
+    let stream_request = route_info.client_streaming
+        || (route_info.server_streaming
+            && (streaming_validation == StreamingValidation::AlreadyValidated
+                || !proxy.auth.trace_disabled()));
 
     let (parts, body) = req.into_parts();
 
@@ -692,7 +697,7 @@ async fn handle_inner(
     // whether they may is the target's policy, and neither moves the call.
     // (An MCP session's route field is the one the gateway fills in, from the
     // token, before it is read: #15, `mcp_session_tenant`.)
-    let (tonic_req, tenant) = if is_streaming {
+    let (tonic_req, tenant) = if stream_request {
         if streaming_validation == StreamingValidation::RequestHeader {
             if let Err((code, msg)) = proxy
                 .auth
@@ -770,7 +775,7 @@ async fn handle_inner(
             return tonic_status_to_response(tonic::Status::new(grpc_code, msg));
         }
 
-        // Unary: buffer body, extract frame, validate, trace, then forward.
+        // A single request: buffer, extract frame, validate, trace, then forward.
         let body_bytes = match axum::body::to_bytes(body, 5 + MAX_GRPC_MESSAGE_BYTES).await {
             Ok(b) => b,
             Err(e) => {
@@ -820,6 +825,9 @@ async fn handle_inner(
                 // Trace: extract trace_id from proto field 200.
                 match <TraceProbe as prost::Message>::decode(proto_bytes) {
                     Ok(probe) if !probe.trace_id.is_empty() => {
+                        if let Err(status) = proxy.auth.check_trace(&probe.trace_id) {
+                            return tonic_status_to_response(status);
+                        }
                         // Who the gateway proxies for: the token validate_c2s
                         // verified above, read again only for a traced call.
                         let (tid, peer) = proxy.auth.trace_caller(
