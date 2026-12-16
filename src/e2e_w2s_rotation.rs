@@ -854,3 +854,17 @@ async fn a_websocket_stream_falls_back_to_the_plain_method_without_the_sibling()
     assert_eq!(answer["traceId"], trace_id(1), "{answer}");
     assert_eq!(f.proxy.sessions.len(), 0, "no session was issued");
 }
+
+#[tokio::test]
+async fn disabled_trace_refuses_rotating_sse_before_opening_a_leg() {
+    let f = fixture(true).await;
+    f.proxy.auth.set_trace_disabled(true);
+    let response = f.sse("new", &f.token(f.stream, "alice", 60)).await;
+    assert_eq!(response.status(), axum::http::StatusCode::FORBIDDEN);
+    assert_eq!(response.headers()["grpc-status"], "7");
+    let body = axum::body::to_bytes(response.into_body(), 1 << 16).await.expect("body");
+    let body: serde_json::Value = serde_json::from_slice(&body).expect("a JSON error");
+    assert_eq!(body["error"], "tracing is disabled for this fleet");
+    assert!(f.log.legs.lock().unwrap().is_empty());
+    assert!(f.log.received.lock().unwrap().is_empty());
+}

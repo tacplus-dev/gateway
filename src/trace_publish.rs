@@ -93,6 +93,15 @@ pub fn non_blocking(sink: Sink, dropped: Arc<Dropped>) -> Publish {
     })
 }
 
+// A response can finish after a fleet policy change, including on an open stream.
+pub fn gated(auth: Arc<crate::auth::GatewayAuth>, publish: Publish) -> Publish {
+    Arc::new(move |event| {
+        if !auth.trace_disabled() {
+            publish(event);
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -105,6 +114,23 @@ mod tests {
             trace_id: TRACE.to_string(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn disabled_trace_suppresses_late_events_until_reenabled() {
+        let auth = Arc::new(crate::auth::GatewayAuth::new(
+            Arc::new(gateway_grpcserver::authorizer::JwkCache::seeded(vec![])),
+            false,
+        ));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&events);
+        let publish = gated(auth.clone(), Arc::new(move |e| captured.lock().unwrap().push(e)));
+        auth.set_trace_disabled(true);
+        publish(event());
+        assert!(events.lock().unwrap().is_empty());
+        auth.set_trace_disabled(false);
+        publish(event());
+        assert_eq!(events.lock().unwrap().len(), 1);
     }
 
     /// Every event the proxy publishes reaches the sink, as it was built.

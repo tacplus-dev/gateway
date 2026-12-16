@@ -178,6 +178,14 @@ The gateway checks `aud` (audience) against the **target service**, not "gateway
 
 ## Trace Pipeline
 
+`gateway.Config.disable_trace_propagation` defaults to false. Set it to true
+in the fleet UniConfig to refuse traced requests at the gateway. The generated
+config watch applies changes to the next messages of open streams as well.
+The gateway rejects trace query tokens and nonempty request trace IDs before
+forwarding them, and suppresses gateway events even for responses completing
+after disablement. Already queued events cannot be recalled. Untraced calls
+continue normally. Kernel's `trace_roles` controls issuance and watches separately.
+
 A unary call through `proxy_grpc` (gRPC, or REST translated to it) whose request carries a `trace_id` (proto field 200) is a traced hop at the edge:
 
 1. Once the caller's token is verified, the gateway publishes an `EXTERNAL_REQUEST` `TraceEvent`: the `trace_id`, its `TraceRound`, and the verified caller's `tid` and compact subject (`peer`) by the generated `trace_caller`; both are empty for a caller with no verified token (a `NoAuth` route, e.g. a person's login hop), which a tenant's watch shows only as a marker.

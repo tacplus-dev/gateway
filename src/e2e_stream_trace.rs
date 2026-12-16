@@ -66,8 +66,8 @@ const SESSION_ID: &str = "00112233445566778899aabbccddeeff00112233445566778899aa
 // ── the backends ────────────────────────────────────────────────────────────
 
 /// Stands in for eventbus's `TraceSession` and oauth's `Session`. Each records
-/// the `trace_id` of the (first) request it decoded and answers with one
-/// message, then ends its stream.
+/// the `trace_id` of the (first) request it decoded and ends its stream after two
+/// replies for SubscribeTrace, one for BrokerSession.
 #[derive(Default)]
 struct StandIn {
     subscribe_trace: Mutex<Vec<String>>,
@@ -76,7 +76,7 @@ struct StandIn {
 
 #[tonic::async_trait]
 impl TraceSession for StandIn {
-    type SubscribeTraceStream = tokio_stream::Once<Result<TraceEvent, tonic::Status>>;
+    type SubscribeTraceStream = futures::stream::BoxStream<'static, Result<TraceEvent, tonic::Status>>;
 
     async fn subscribe_trace(
         &self,
@@ -84,10 +84,15 @@ impl TraceSession for StandIn {
     ) -> Result<tonic::Response<Self::SubscribeTraceStream>, tonic::Status> {
         let trace_id = request.into_inner().trace_id;
         self.subscribe_trace.lock().expect("seen").push(trace_id.clone());
-        Ok(tonic::Response::new(tokio_stream::once(Ok(TraceEvent {
-            trace_id,
+        // The watched trace has a required ID even if this request itself
+        // has no optional propagation ID (field 200).
+        let event_id = if trace_id.is_empty() { TRACE_ID } else { &trace_id };
+        let events = ["first", "second"].map(|peer| Ok(TraceEvent {
+            trace_id: event_id.to_string(),
+            peer: peer.to_string(),
             ..Default::default()
-        }))))
+        }));
+        Ok(tonic::Response::new(tokio_stream::iter(events).boxed()))
     }
 }
 
@@ -217,11 +222,11 @@ pub(crate) async fn serve(app: axum::Router) -> std::net::SocketAddr {
 
 // ── the runs ────────────────────────────────────────────────────────────────
 
-/// `proxy_grpc::handle`'s streaming path (`validated_streaming_body`).
-#[tokio::test]
-async fn the_grpc_proxy_carries_the_trace_id_on_a_server_stream() {
-    let backend = Arc::new(StandIn::default());
-    let (proxy, user) = spawn_backends(backend.clone()).await;
+async fn subscribe_through_gateway(
+    proxy: Arc<ProxyState>,
+    user: String,
+    trace_id: &str,
+) -> Result<tonic::Response<tonic::Streaming<TraceEvent>>, tonic::Status> {
     let addr = serve(axum::Router::new().fallback(axum::routing::any(
         move |req: axum::http::Request<axum::body::Body>| {
             let proxy = proxy.clone();
@@ -235,11 +240,11 @@ async fn the_grpc_proxy_carries_the_trace_id_on_a_server_stream() {
         .connect()
         .await
         .expect("connect to gateway");
-    let mut events = TraceSessionClient::new(channel)
+    TraceSessionClient::new(channel)
         .subscribe_trace({
             let mut request = tonic::Request::new(WatchTraceRequest {
                 trace_token: TRACE_TOKEN.to_string(),
-                trace_id: TRACE_ID.to_string(),
+                trace_id: trace_id.to_string(),
                 ..Default::default()
             });
             request
@@ -248,13 +253,100 @@ async fn the_grpc_proxy_carries_the_trace_id_on_a_server_stream() {
             request
         })
         .await
+}
+
+#[tokio::test]
+async fn disabled_trace_refuses_a_grpc_stream_message_before_the_backend() {
+    let backend = Arc::new(StandIn::default());
+    let (proxy, user) = spawn_backends(backend.clone()).await;
+    proxy.auth.set_trace_disabled(true);
+    let result = timeout(Duration::from_secs(5), subscribe_through_gateway(proxy, user, TRACE_ID))
+        .await.expect("gateway reply");
+    let status = result.err().expect("traced stream refused");
+    assert_eq!(status.code(), tonic::Code::PermissionDenied, "{status:?}");
+    assert_eq!(status.message(), "tracing is disabled for this fleet");
+    assert!(backend.subscribe_trace.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn disabled_trace_preserves_grpc_server_streams_without_a_request_trace_id() {
+    // The RPC's trace token is its payload, distinct from the optional field 200.
+    let backend = Arc::new(StandIn::default());
+    let (proxy, user) = spawn_backends(backend.clone()).await;
+    proxy.auth.set_trace_disabled(true);
+    timeout(Duration::from_secs(5), async {
+        let mut events = subscribe_through_gateway(proxy, user, "").await
+            .expect("server stream").into_inner();
+        for expected in ["first", "second"] {
+            let event = events.message().await.expect("stream").expect("event");
+            assert_eq!(event.trace_id, TRACE_ID);
+            assert_eq!(event.peer, expected);
+        }
+        assert!(events.message().await.expect("end of stream").is_none());
+    }).await.expect("gRPC stream completed");
+    assert_eq!(*backend.subscribe_trace.lock().unwrap(), vec![String::new()]);
+}
+
+#[tokio::test]
+async fn disabled_trace_refuses_rest_server_stream_body_before_the_backend() {
+    let backend = Arc::new(StandIn::default());
+    let (proxy, user) = spawn_backends(backend.clone()).await;
+    proxy.auth.set_trace_disabled(true);
+    timeout(Duration::from_secs(5), async {
+        let response = rest_router(proxy).oneshot(
+            axum::http::Request::post("/eventbus/TraceSession/SubscribeTrace")
+                .header(axum::http::header::CONTENT_TYPE, "application/json")
+                .header(axum::http::header::AUTHORIZATION, user)
+                .body(axum::body::Body::from(
+                    serde_json::json!({"traceToken": TRACE_TOKEN, "traceId": TRACE_ID}).to_string(),
+                )).expect("request"),
+        ).await.expect("router answers");
+        assert_eq!(response.status(), axum::http::StatusCode::FORBIDDEN);
+        let body = axum::body::to_bytes(response.into_body(), 4096).await.expect("denial");
+        assert!(String::from_utf8_lossy(&body).contains("tracing is disabled for this fleet"));
+    }).await.expect("SSE refused");
+    assert!(backend.subscribe_trace.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn disabled_trace_preserves_rest_server_streams_without_a_request_trace_id() {
+    let backend = Arc::new(StandIn::default());
+    let (proxy, user) = spawn_backends(backend.clone()).await;
+    proxy.auth.set_trace_disabled(true);
+    timeout(Duration::from_secs(5), async {
+        let response = rest_router(proxy).oneshot(
+            axum::http::Request::post("/eventbus/TraceSession/SubscribeTrace")
+                .header(axum::http::header::CONTENT_TYPE, "application/json")
+                .header(axum::http::header::AUTHORIZATION, user)
+                .body(axum::body::Body::from(
+                    serde_json::json!({"traceToken": TRACE_TOKEN}).to_string(),
+                )).expect("request"),
+        ).await.expect("router answers");
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20).await.expect("SSE");
+        let events: Vec<serde_json::Value> = std::str::from_utf8(&body).expect("UTF-8")
+            .lines().filter_map(|line| line.strip_prefix("data:"))
+            .map(|data| serde_json::from_str(data).expect("JSON event")).collect();
+        assert_eq!(events.len(), 2, "SSE: {}", String::from_utf8_lossy(&body));
+        assert_eq!(events[0]["peer"], "first");
+        assert_eq!(events[1]["peer"], "second");
+    }).await.expect("SSE stream completed");
+    assert_eq!(*backend.subscribe_trace.lock().unwrap(), vec![String::new()]);
+}
+
+/// `proxy_grpc::handle`'s streaming path (`validated_streaming_body`).
+#[tokio::test]
+async fn the_grpc_proxy_carries_the_trace_id_on_a_server_stream() {
+    let backend = Arc::new(StandIn::default());
+    let (proxy, user) = spawn_backends(backend.clone()).await;
+    let mut events = subscribe_through_gateway(proxy, user, TRACE_ID).await
         .expect("SubscribeTrace must reach eventbus through the gateway")
         .into_inner();
     let event = events
         .message()
         .await
         .expect("stream")
-        .expect("the stand-in's one event");
+        .expect("the stand-in's first event");
 
     assert_eq!(event.trace_id, TRACE_ID, "the response must be the backend's");
     assert_eq!(
@@ -344,4 +436,23 @@ async fn websocket_stream_translation_carries_the_trace_id_to_the_backend() {
         vec![TRACE_ID.to_string()],
         "oauth must receive the trace_id of the WebSocket frame"
     );
+}
+
+#[tokio::test]
+async fn disabled_trace_refuses_websocket_body_before_the_backend() {
+    let backend = Arc::new(StandIn::default());
+    let (proxy, _) = spawn_backends(backend.clone()).await;
+    let addr = serve(rest_router(proxy.clone())).await;
+    let (mut ws, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/oauth/Session/BrokerSession"))
+            .await.expect("WebSocket upgrade");
+    proxy.auth.set_trace_disabled(true);
+    ws.send(Message::Text(
+        serde_json::json!({"sessionId": SESSION_ID, "traceId": TRACE_ID})
+            .to_string().into(),
+    )).await.expect("send traced frame");
+    let answer = timeout(Duration::from_secs(5), ws.next())
+        .await.expect("reply").expect("message").expect("frame");
+    assert!(matches!(&answer, Message::Text(t) if t.contains("tracing is disabled")));
+    assert!(backend.broker_session.lock().unwrap().is_empty());
 }

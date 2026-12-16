@@ -687,3 +687,17 @@ async fn unimplemented_from_a_backend_without_the_sibling_reaches_the_client() {
     assert_eq!(status.code(), tonic::Code::Unimplemented, "{status:?}");
     assert_eq!(f.proxy.sessions.len(), 0, "no session was issued");
 }
+
+#[tokio::test]
+async fn disabled_trace_blocks_a_message_on_an_already_open_leg() {
+    let f = fixture(true).await;
+    let mut leg = open_leg(&f.channel, &f.path, Some(&f.token("alice", 30)), "")
+        .await.expect("open");
+    leg.session_id().await;
+    f.proxy.auth.set_trace_disabled(true);
+    leg.send(message(0)).await;
+    let status = timeout(Duration::from_secs(5), leg.next())
+        .await.expect("gateway reply").expect_err("disabled trace");
+    assert_eq!(status.code(), tonic::Code::PermissionDenied);
+    assert!(f.log.received.lock().unwrap().is_empty());
+}
