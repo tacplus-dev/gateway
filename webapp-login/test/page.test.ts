@@ -687,6 +687,110 @@ test('a binding failure shows an alert and Start again returns to the providers'
   assert.deepEqual(labels(c, 'p'), ['Continue with Apple', 'Continue with Google', 'Continue with Microsoft']);
 });
 
+test('a canceled signed-out callback shows safe guidance and Back restores provider choices', async () => {
+  const auth = new FakeOauth([GOOGLE, MICROSOFT], {}).auth();
+  let mints = 0;
+  auth.mintCallbackTokens = async () => {
+    mints++;
+    throw new Error('canceled callback reached the mint');
+  };
+  win.history.replaceState(null, '', '/?error=access_denied&error_description=private+provider+detail');
+
+  const c = await mount(new RealSignIn(auth, signedOut, 'https://app.example.com/'));
+  assert.equal(c.querySelector('[role="alert"]')?.textContent, 'Sign-in was canceled. Go back and try again.');
+  assert.equal(win.location.search, '');
+
+  buttons(c, 'back')[0].click();
+  await settled();
+  assert.deepEqual(labels(c, 'p'), ['Continue with Google', 'Continue with Microsoft']);
+  assert.equal(c.querySelector('[role="alert"]')?.textContent, '');
+  assert.equal(mints, 0);
+  assert.equal(localStorage.length, 0);
+});
+
+// LoginAuth receives W2SError from the consumer's generated client. Mirror
+// its fields here so the library tests can run independently of that model.
+function w2sError(code: number, message: string, status: number): Error {
+  return Object.assign(new Error(message), { name: 'W2SError', code, status });
+}
+
+for (const provider of [GOOGLE, MICROSOFT]) {
+  test(`a denied ${provider.name} callback displays guidance without starting a session`, async () => {
+    const oauth = new FakeOauth([GOOGLE, MICROSOFT], {});
+    const auth = oauth.auth();
+    auth.mintCallbackTokens = async (code, state) => {
+      assert.equal(code, 'denied');
+      assert.equal(state, 's');
+      throw w2sError(7, `tenant does not offer sign-in with ${provider.name}`, 403);
+    };
+    const sessionWrites: string[] = [];
+    const tokens = { ...signedOut, setRefreshToken: (token: string) => { sessionWrites.push(token); } };
+    win.location.assign = (url) => { oauth.sent.push(String(url)); };
+    const signIn = () => new RealSignIn(auth, tokens, 'https://app.example.com/');
+    const start = await mount(signIn());
+    const button = buttons(start, 'p').find((b) => b.textContent === `Continue with ${provider.name}`);
+    assert.ok(button);
+    button.click();
+    await settled();
+    assert.deepEqual(oauth.sent, [`https://idp${provider.providerIndex}.example/authorize`]);
+
+    win.history.replaceState(null, '', '/?code=denied&state=s');
+    const c = await mount(signIn());
+    const alert = c.querySelector<HTMLElement>('.tp-error[role="alert"]');
+    assert.equal(alert?.textContent, GENERIC_REFUSAL);
+    assert.equal(alert?.dataset.reason, 'unknown');
+    assert.deepEqual(sessionWrites, []);
+    assert.equal(localStorage.length, 0);
+    assert.equal(win.location.search, '');
+
+    buttons(c, 'back')[0].click();
+    await settled();
+    assert.deepEqual(labels(c, 'p'), ['Continue with Google', 'Continue with Microsoft']);
+    assert.equal(c.querySelector('[role="alert"]')?.textContent, '');
+  });
+
+  test(`a refused ${provider.name} add-sign-in shows the stable kernel guidance and keeps the existing session`, async () => {
+    const reason = 'PERSONAL_LINK_REFUSAL_COMPANY_BORN_PERSON';
+    const oauth = new FakeOauth([GOOGLE, MICROSOFT], {});
+    const auth: LoginAuth = {
+      ...oauth.auth(),
+      async mintCallbackTokens(code, state) {
+        assert.deepEqual([code, state], ['added', 's']);
+        return { refreshToken: 'new-credential', accessToken: 'e30.e30.sig' };
+      },
+    };
+    let refreshToken = 'existing-credential';
+    const sessionWrites: string[] = [];
+    const tokens = {
+      ...signedOut,
+      getRefreshToken: () => refreshToken,
+      setRefreshToken: (token: string) => { sessionWrites.push(token); refreshToken = token; },
+    };
+    const merges: unknown[][] = [];
+    const merger = {
+      async mergePeople(current: string, added: string, confirm: boolean): Promise<string> {
+        merges.push([current, added, confirm]);
+        throw w2sError(9, `${reason}: ${raw}`, 500);
+      },
+    };
+    win.location.assign = (url) => { oauth.sent.push(String(url)); };
+    const signIn = () => new RealSignIn(auth, tokens, 'https://app.example.com/', merger);
+    await signIn().startAdding(provider.providerIndex);
+    assert.deepEqual(oauth.sent, [`https://idp${provider.providerIndex}.example/authorize`]);
+
+    win.history.replaceState(null, '', '/?code=added&state=s');
+    const c = await mount(signIn());
+    const alert = c.querySelector<HTMLElement>('.tp-error[role="alert"]');
+    assert.equal(alert?.textContent, REFUSAL_MESSAGES[reason]);
+    assert.equal(alert?.dataset.reason, reason);
+    assert.ok(!c.textContent?.includes(raw));
+    assert.deepEqual(merges, [['existing-credential', 'new-credential', false]]);
+    assert.deepEqual(sessionWrites, []);
+    assert.equal(tokens.getRefreshToken(), 'existing-credential');
+    assert.equal(win.location.search, '');
+  });
+}
+
 test('reloading the link prompt offers linking again and Cancel discards the receipt', async () => {
   const { page, callback, calls } = bindingPage();
   await callback();
@@ -779,7 +883,7 @@ test('a refused add shows the page message and reason, and Back returns to the i
 
 test('an add button routes a re-auth or refusal to its screen', async () => {
   for (const err of [new ReauthNeeded(STALE), refusalOf({ message: `${STALE}: ${raw}` })]) {
-    const signIn = stub(new Redirect(), ME);
+    const signIn = stub(new Redirect(), ME, [{ idpId: 'microsoft' }]);
     signIn.startAdding = async () => { throw err; };
     const c = await mount(signIn);
     buttons(c, 'add')[0].click();
@@ -788,5 +892,28 @@ test('an add button routes a re-auth or refusal to its screen', async () => {
     assert.ok(buttons(c, err instanceof ReauthNeeded ? 'reauth' : 'back').length);
     assert.ok(c.textContent?.includes(REFUSAL_MESSAGES[STALE]));
     assert.ok(!c.textContent?.includes(raw));
+  }
+});
+
+test('a tenant-only session keeps its apps and sign-out without asking for a person account on reload', async () => {
+  const me = { subject: '/users/tenant', tenant: '/tenants/alpha' };
+  const signIn = stub(new Redirect(), me);
+  let lookups = 0;
+  signIn.canManageAccount = () => true;
+  signIn.linkedAccounts = async () => {
+    lookups++;
+    throw Object.assign(new Error('this session is no longer valid: sign in again'), { code: 7 });
+  };
+  for (let render = 0; render < 2; render++) {
+    const c = await mount(signIn, {
+      title: 'Test fleet',
+      apps: async () => [{ service: 'echo', title: 'Echo', path: '/-/apps/echo/', version: '1' }],
+    });
+    assert.equal(lookups, 0);
+    assert.match(c.textContent ?? '', /\/tenants\/alpha/);
+    assert.ok(c.querySelector('a[href="/-/apps/echo/"]'));
+    assert.equal(buttons(c, 'out').length, 1);
+    for (const kind of ['add', 'everywhere', 'delete', 'unlink', 'retry']) assert.equal(buttons(c, kind).length, 0);
+    assert.equal(error(c), '');
   }
 });
