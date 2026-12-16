@@ -89,7 +89,7 @@ message Config {
 
   // external_key_pem is the PEM-encoded private key of external_cert_pem's leaf.
   // Supplied via secrets overlay — never committed to VCS.
-  string external_key_pem = 10;
+  string external_key_pem = 10 [(spec.sensitive) = {}];
 
   // root_ca holds the root CA certificate(s) that clients should trust when
   // connecting to the gateway's external HTTPS endpoint. Served via PublicCa

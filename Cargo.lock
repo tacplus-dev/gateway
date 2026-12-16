@@ -868,12 +868,15 @@ name = "gateway-model-types"
 version = "1.0.0"
 dependencies = [
  "base64 0.21.7",
+ "getrandom 0.2.17",
+ "hex",
  "pbjson",
  "prost",
  "regex",
  "serde",
  "serde-saphyr",
  "serde_json",
+ "sha2 0.11.1",
  "toml",
  "tonic",
  "tonic-prost",
