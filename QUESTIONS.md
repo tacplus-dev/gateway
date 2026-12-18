@@ -24,7 +24,14 @@ object_wrapper_shape,generated_package_wildcard}`, all four
 touch those tests. They are outside the blob-proxy task. A regen against current
 tacplus and protos is the likely fix.
 
-## 3. Upload 503 covers every failed hop, not only "pod dead" (2026-09-29)
+---
+
+# ANSWERED
+
+## 3. Upload 503 covers every failed hop, not only "pod dead" (2026-09-29) — MOOT
+
+**Moot:** 2026-12-18. The current blobstore does not ship in 3.0 (tacplus-dev/operator#105), and
+`src/blob_proxy.rs`, with its upload path, is removed: there is no upload hop left to answer.
 
 `blob_proxy::forward` now answers **503** for any `proxy_streaming` error on
 `PUT /upload/*`: connect refused, reset mid-body, closed before a response.
@@ -35,10 +42,6 @@ A client that drops its own connection mid-upload also takes this path. It
 gets the 503 on a connection it has already abandoned, so nothing sees it.
 
 **Default taken:** did not add a `Retry-After` header. Is one wanted?
-
----
-
-# ANSWERED
 
 ## 1. SM needs to expose grpc_health reporter for services that bypass `run()` — RESOLVED
 

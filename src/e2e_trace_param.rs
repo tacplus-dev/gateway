@@ -654,7 +654,7 @@ async fn the_parameter_is_off_the_uri_behind_the_edge() {
 
     for (sent, seen) in [
         (format!("/realms/x/login?a=1&trace_id={token}&b=2"), "/realms/x/login?a=1&b=2"),
-        (format!("/b/blob?trace_id={token}"), "/b/blob"),
+        (format!("/some/path?trace_id={token}"), "/some/path"),
         ("/?trace_id=garbage".to_string(), "/"),
         ("/plain?a=1".to_string(), "/plain?a=1"),
     ] {

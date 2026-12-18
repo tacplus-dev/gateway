@@ -330,7 +330,7 @@ impl RateLimiter {
         }
     }
 
-    /// Defaults, overridable by env var, like `limits::EdgeLimits`: an operator
+    /// Defaults, overridable by env var, like [`EdgeLimits`]: an operator
     /// raising or lowering a limit during an incident must not need a rebuild. The
     /// burst scales with the rate so one knob moves both.
     pub(crate) fn from_env(var: &str, default_rate: f64, default_burst: f64) -> Self {

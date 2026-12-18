@@ -31,6 +31,6 @@ Ported through `d0b7ad44e70879ebd8af4fa6ae398915cb213892`.
 
 2026-12-17, blobstore not in 3.0 (tacplus-dev/operator#105): the current blobstore does not ship in 3.0, so
 the blob byte paths are gone from the edge. Removed `src/blob_proxy.rs` (the `/b/` and `/upload/` proxy, its
-per-token limit), and the port-80 404 for those paths in `src/plain_http.rs`. The per-source-IP limiter and `PeerAddr`, which the
-sign-in limit also uses, moved to `src/limits.rs`; `forwardable`, which the IdP proxy also uses, moved to
-`src/idp_proxy.rs`.
+per-token limit), and the port-80 404 for those paths in `src/plain_http.rs`. The per-source-IP limiter and
+`PeerAddr`, which the sign-in limit uses, moved to `src/limits.rs`; `forwardable`, which the IdP proxy uses,
+moved to `src/idp_proxy.rs`.
