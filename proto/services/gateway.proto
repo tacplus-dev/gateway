@@ -100,9 +100,8 @@ message Config {
   // http_listener is the PLAINTEXT listener behind the edge's port 80, when
   // one LoadBalancer carries both 443 and 80 to the gateway.
   //
-  // On this listener the gateway does exactly three things:
-  //   - GET/HEAD of the blob paths (/b/*, /upload/*) gets a 404
-  //   - any other GET/HEAD gets a 301 to the same path on https://
+  // On this listener the gateway does exactly two things:
+  //   - a GET/HEAD gets a 301 to the same path on https://
   //   - any other method gets a 405
   //
   // Empty disables the listener — nothing binds. The operator sets it (to

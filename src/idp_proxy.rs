@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axum::body::Body;
 use axum::response::Response;
-use http::{Request, StatusCode};
+use http::{HeaderMap, Request, StatusCode};
 use http_body_util::BodyExt;
 use hyper_util::rt::TokioIo;
 use rustls::RootCertStore;
@@ -18,7 +18,6 @@ use tokio_rustls::TlsConnector;
 const GATEWAY_PROXY_PATH_REALMS: &str = "/realms";
 const GATEWAY_PROXY_PATH_ADMIN: &str = "/admin";
 
-use crate::blob_proxy::forwardable;
 use crate::health::HealthWatcher;
 
 /// IdpProxy HTTPS-proxies requests to the Keycloak IDP service.
@@ -260,6 +259,30 @@ fn error_response(status: StatusCode, msg: &'static str) -> Response<Body> {
         .unwrap()
 }
 
+/// The headers that may cross the hop: everything except the hop-by-hop ones and
+/// Host.
+///
+/// Hop-by-hop headers describe THIS connection, not the message, and forwarding
+/// them is how a proxy ends up advertising a framing or a keep-alive the next hop
+/// did not agree to. `Content-Length` is deliberately NOT in this list — it is
+/// end-to-end and a request body's length has to reach the backend.
+pub(crate) fn forwardable(headers: &HeaderMap) -> impl Iterator<Item = (&http::HeaderName, &http::HeaderValue)> {
+    headers.iter().filter(|(name, _)| {
+        !matches!(
+            name.as_str(),
+            "connection"
+                | "keep-alive"
+                | "proxy-authenticate"
+                | "proxy-authorization"
+                | "te"
+                | "trailer"
+                | "transfer-encoding"
+                | "upgrade"
+                | "host"
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -342,5 +365,22 @@ mod tests {
         assert!(head.contains("content-type: application/x-www-form-urlencoded\r\n"), "{head}");
         assert!(head.contains("content-length: 5\r\n"), "the re-framed body is sent by its length:\n{head}");
         assert_eq!(&received[end..], b"a=b&c");
+    }
+
+    #[test]
+    fn hop_by_hop_headers_do_not_cross_the_hop() {
+        let mut headers = http::HeaderMap::new();
+        headers.insert(header::HOST, "console.example.com".parse().unwrap());
+        headers.insert(header::CONNECTION, "keep-alive".parse().unwrap());
+        headers.insert(header::TRANSFER_ENCODING, "chunked".parse().unwrap());
+        headers.insert(header::CONTENT_LENGTH, "1234".parse().unwrap());
+        headers.insert(header::RANGE, "bytes=0-99".parse().unwrap());
+
+        let forwarded: Vec<String> = forwardable(&headers).map(|(n, _)| n.to_string()).collect();
+        assert!(forwarded.contains(&"content-length".to_string()), "a body's length is end-to-end");
+        assert!(forwarded.contains(&"range".to_string()), "Range is end-to-end");
+        for dropped in ["host", "connection", "transfer-encoding"] {
+            assert!(!forwarded.contains(&dropped.to_string()), "{dropped} must not be forwarded");
+        }
     }
 }

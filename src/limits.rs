@@ -5,8 +5,10 @@
 //! are reachable by an unauthenticated caller, so all three are capped here,
 //! at the outermost layer of the stack.
 
-use std::collections::HashSet;
-use std::time::Duration;
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::error_handling::HandleErrorLayer;
@@ -20,7 +22,6 @@ use tower_http::body::Limited;
 use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::map_request_body::MapRequestBodyLayer;
 
-use crate::blob_proxy::{ip_key, PeerAddr, RateLimiter};
 use crate::proxy_grpc;
 
 /// Concurrent in-flight requests admitted by the router. Beyond this, requests
@@ -188,7 +189,7 @@ impl SignInLimit {
 
     /// The refusal for a public sign-in call over its source IP's limit, or
     /// None to let the request through. A request with no [`PeerAddr`] is let
-    /// through, as on the blob paths.
+    /// through.
     pub fn refusal(&self, req: &Request<Body>) -> Option<Response> {
         if !self.paths.contains(req.uri().path()) {
             return None;
@@ -230,6 +231,154 @@ fn handle_edge_error(err: BoxError) -> std::future::Ready<Response> {
             .into_response()
     };
     std::future::ready(response)
+}
+
+/// Buckets kept before the limiter prunes idle ones. A bound is required: the key
+/// space is every source address that calls, which an attacker can widen.
+const MAX_TRACKED_KEYS: usize = 20_000;
+
+/// How long a bucket may go untouched before a prune may drop it. Dropping a
+/// bucket forgives its accumulated debt, so it has to be comfortably longer than
+/// the time it takes a full bucket to refill.
+const BUCKET_IDLE_SECS: f64 = 60.0;
+
+/// PeerAddr is the client's socket address, inserted per connection by
+/// [`with_peer_addr`].
+///
+/// It exists because the per-source-IP limit has to key on something a client
+/// cannot choose. `X-Forwarded-For` is a request header — any client can send one
+/// — so keying on it would let an attacker both evade its own limit and exhaust
+/// somebody else's. The peer address is what the socket says.
+#[derive(Clone, Copy, Debug)]
+pub struct PeerAddr(pub SocketAddr);
+
+/// Wraps a finished edge service so every request carries its connection's
+/// [`PeerAddr`].
+///
+/// `axum_server::serve` takes a `MakeService<SocketAddr, _>`, which is any
+/// `Service<SocketAddr>` returning the per-connection service — so this is the
+/// documented seam rather than a hook prised open. The gateway serves its router
+/// through `tower::make::Shared`, which discards the address; this keeps
+/// everything else about that wiring identical and only stops discarding it.
+pub fn with_peer_addr<S>(service: S) -> impl tower::Service<SocketAddr, Response = PeerAddrService<S>, Error = std::convert::Infallible, Future = std::future::Ready<Result<PeerAddrService<S>, std::convert::Infallible>>> + Clone
+where
+    S: Clone,
+{
+    tower::service_fn(move |peer: SocketAddr| {
+        std::future::ready(Ok(PeerAddrService { inner: service.clone(), peer }))
+    })
+}
+
+/// The per-connection service [`with_peer_addr`] produces: it stamps `PeerAddr`
+/// into the request's extensions and delegates.
+#[derive(Clone)]
+pub struct PeerAddrService<S> {
+    inner: S,
+    peer: SocketAddr,
+}
+
+impl<S, B> tower::Service<Request<B>> for PeerAddrService<S>
+where
+    S: tower::Service<Request<B>>,
+{
+    type Response = S::Response;
+    type Error = S::Error;
+    type Future = S::Future;
+
+    fn poll_ready(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, mut req: Request<B>) -> Self::Future {
+        req.extensions_mut().insert(PeerAddr(self.peer));
+        self.inner.call(req)
+    }
+}
+
+/// ip_key is the per-IP bucket key. The whole address, v4 or v6: a /64's worth of
+/// v6 addresses is one host's, but narrowing that is a policy decision the edge
+/// limiter does not make either.
+pub(crate) fn ip_key(ip: IpAddr) -> String {
+    ip.to_string()
+}
+
+/// A token-bucket limiter over string keys.
+///
+/// A bucket rather than a fixed window because a fixed window lets twice the rate
+/// through across a boundary, and because a client's requests arrive in a clump
+/// that a burst allowance should absorb rather than refuse.
+pub(crate) struct RateLimiter {
+    rate_per_sec: f64,
+    burst: f64,
+    buckets: Mutex<HashMap<String, Bucket>>,
+}
+
+struct Bucket {
+    tokens: f64,
+    last: Instant,
+}
+
+impl RateLimiter {
+    pub(crate) fn new(rate_per_sec: f64, burst: f64) -> Self {
+        Self {
+            rate_per_sec,
+            burst,
+            buckets: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Defaults, overridable by env var, like [`EdgeLimits`]: an operator
+    /// raising or lowering a limit during an incident must not need a rebuild. The
+    /// burst scales with the rate so one knob moves both.
+    pub(crate) fn from_env(var: &str, default_rate: f64, default_burst: f64) -> Self {
+        let rate = match std::env::var(var) {
+            Ok(v) => match v.parse::<f64>() {
+                Ok(n) if n > 0.0 => n,
+                _ => {
+                    tracing::warn!(var, value = %v, default_rate, "ignoring unparsable rate limit");
+                    default_rate
+                }
+            },
+            Err(_) => default_rate,
+        };
+        Self::new(rate, default_burst * (rate / default_rate))
+    }
+
+    /// Takes one token, or refuses.
+    pub(crate) fn allow(&self, key: &str) -> bool {
+        let now = Instant::now();
+        let mut buckets = self.buckets.lock().expect("rate limiter mutex poisoned");
+        if buckets.len() >= MAX_TRACKED_KEYS && !buckets.contains_key(key) {
+            prune(&mut buckets, now);
+            if buckets.len() >= MAX_TRACKED_KEYS {
+                // The table is full of live buckets. Refusing is the safe answer:
+                // the alternative is letting the key space grow without bound,
+                // which is the thing being defended against.
+                return false;
+            }
+        }
+        let bucket = buckets.entry(key.to_string()).or_insert(Bucket {
+            tokens: self.burst,
+            last: now,
+        });
+        let elapsed = now.duration_since(bucket.last).as_secs_f64();
+        bucket.last = now;
+        bucket.tokens = (bucket.tokens + elapsed * self.rate_per_sec).min(self.burst);
+        if bucket.tokens < 1.0 {
+            return false;
+        }
+        bucket.tokens -= 1.0;
+        true
+    }
+}
+
+/// Drops buckets that have been idle long enough that dropping them forgives no
+/// real debt (an idle bucket has refilled to full anyway).
+fn prune(buckets: &mut HashMap<String, Bucket>, now: Instant) {
+    buckets.retain(|_, b| now.duration_since(b.last).as_secs_f64() < BUCKET_IDLE_SECS);
 }
 
 #[cfg(test)]
@@ -435,5 +584,44 @@ mod tests {
             StatusCode::PAYLOAD_TOO_LARGE,
             "a body over the cap is rejected"
         );
+    }
+
+    #[test]
+    fn a_bucket_allows_its_burst_then_refuses() {
+        let limiter = RateLimiter::new(1.0, 3.0);
+        for i in 0..3 {
+            assert!(limiter.allow("k"), "request {i} is inside the burst");
+        }
+        assert!(!limiter.allow("k"), "the request past the burst must be refused");
+        // A different key has its own bucket.
+        assert!(limiter.allow("other"));
+    }
+
+    #[test]
+    fn a_bucket_refills_over_time() {
+        // 20/s refills a token every 50ms: slow enough that the back-to-back
+        // second call cannot refill on a loaded machine, as 1ms at 1000/s did.
+        let limiter = RateLimiter::new(20.0, 1.0);
+        assert!(limiter.allow("k"));
+        assert!(!limiter.allow("k"));
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(limiter.allow("k"), "100ms at 20/s must have refilled the bucket");
+    }
+
+    #[test]
+    fn idle_buckets_are_pruned() {
+        let mut buckets = HashMap::new();
+        let now = Instant::now();
+        buckets.insert("fresh".to_string(), Bucket { tokens: 0.0, last: now });
+        buckets.insert(
+            "stale".to_string(),
+            Bucket {
+                tokens: 0.0,
+                last: now - std::time::Duration::from_secs_f64(BUCKET_IDLE_SECS + 1.0),
+            },
+        );
+        prune(&mut buckets, now);
+        assert!(buckets.contains_key("fresh"));
+        assert!(!buckets.contains_key("stale"), "an idle bucket must be dropped");
     }
 }

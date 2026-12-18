@@ -22,7 +22,7 @@
 //!   `400` / `INVALID_ARGUMENT`: one trace per request, never a guess.
 //!
 //! The parameter is taken off every request's URI at the edge (`strip`),
-//! before anything routes, forwards (the IdP and blob proxies) or logs it,
+//! before anything routes, forwards (the IdP proxy) or logs it,
 //! and every response carries `Referrer-Policy: no-referrer`, so a page
 //! opened with `?trace_id=` does not hand it on to the next site.
 

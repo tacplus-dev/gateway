@@ -643,7 +643,7 @@ async fn a_malformed_trace_id_is_refused_without_repeating_it() {
 }
 
 /// Behind the edge the URI has no `trace_id`: what is routed, forwarded (the
-/// IdP and blob proxies send the URI on) or logged never holds it; and every
+/// IdP proxy sends the URI on) or logged never holds it; and every
 /// response is `Referrer-Policy: no-referrer`.
 #[tokio::test]
 async fn the_parameter_is_off_the_uri_behind_the_edge() {
@@ -654,7 +654,7 @@ async fn the_parameter_is_off_the_uri_behind_the_edge() {
 
     for (sent, seen) in [
         (format!("/realms/x/login?a=1&trace_id={token}&b=2"), "/realms/x/login?a=1&b=2"),
-        (format!("/b/blob?trace_id={token}"), "/b/blob"),
+        (format!("/some/path?trace_id={token}"), "/some/path"),
         ("/?trace_id=garbage".to_string(), "/"),
         ("/plain?a=1".to_string(), "/plain?a=1"),
     ] {
