@@ -199,7 +199,7 @@ Streams carry their trace to the backend in every frame but publish no gateway e
 
 A REST or W2S request over HTTP may name a trace in the reserved query parameter `trace_id` (tacplus-dev/tacplus#265). It carries a **trace token**, never the bare id: a kernel-signed (EdDSA) JWS whose claims are exactly `aud` = `trace`, the 22-character base64url trace id in `trace_id`, `scope`, `requester`, `iat` and `exp` at most an hour later (kernel#113; a person's comes from `kernel.UserMint/MintTraceToken`). Possession is all attaching takes; watching needs a trace role too, and is eventbus's and kernel's check.
 
-- **The edge** (`trace_param::strip`, the outermost layer) takes the parameter off every request's URI before anything routes, forwards (the IdP and blob proxies) or logs it, and marks every response `Referrer-Policy: no-referrer`.
+- **The edge** (`trace_param::strip`, the outermost layer) takes the parameter off every request's URI before anything routes, forwards (the IdP proxy) or logs it, and marks every response `Referrer-Policy: no-referrer`.
 - **The REST leg** verifies the token (`GatewayAuth::trace_of`, with the generated chassis's `verify_trace_token`, tacplus#265: a key of the kernel JWKS, EdDSA or ES256, exactly those claims, `aud`, the hour's cap, `exp`) and sets its trace id into field 200 of the request before it is routed: unary, SSE (rotating or not), each WebSocket frame, the Mint fronts.
 - **Refused**, `400` / `INVALID_ARGUMENT`, naming `trace_id` and never repeating the value: a value that is not shaped like a token (or the parameter given twice), and a body whose field 200 names another trace. A token that does not verify is **dropped silently**: the request goes on untraced.
 

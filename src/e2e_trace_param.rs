@@ -643,7 +643,7 @@ async fn a_malformed_trace_id_is_refused_without_repeating_it() {
 }
 
 /// Behind the edge the URI has no `trace_id`: what is routed, forwarded (the
-/// IdP and blob proxies send the URI on) or logged never holds it; and every
+/// IdP proxy sends the URI on) or logged never holds it; and every
 /// response is `Referrer-Policy: no-referrer`.
 #[tokio::test]
 async fn the_parameter_is_off_the_uri_behind_the_edge() {

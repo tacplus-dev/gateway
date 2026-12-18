@@ -2,17 +2,11 @@
 //!
 //! When one LoadBalancer carries both 443 and 80 to this pod, the gateway — not
 //! a second externally-exposed Service — is what answers on 80. It answers
-//! exactly three ways (it no longer proxies ACME HTTP-01 challenges: the
+//! exactly two ways (it no longer proxies ACME HTTP-01 challenges: the
 //! deployment's pipeline answers ACME by DNS-01, #25):
 //!
-//!   1. The blob store's byte paths — `/b/*` and `/upload/*` — are `404`, NOT
-//!      redirected. The decision doc requires it (R3: "port-80 answers `/b/*`
-//!      with 404"), because the path IS the credential: a `301` puts the token in
-//!      a `Location` header, which is logged by every intermediary between here
-//!      and the client, and it invites a client to keep presenting credentials
-//!      over plaintext. A 404 tells it nothing and costs it one request.
-//!   2. Any other `GET`/`HEAD` is redirected `301` to the same path on `https://`.
-//!   3. Anything else is `405`. A redirect would turn a POST into a GET, and
+//!   1. A `GET`/`HEAD` is redirected `301` to the same path on `https://`.
+//!   2. Anything else is `405`. A redirect would turn a POST into a GET, and
 //!      there is nothing here to serve a body to.
 //!
 //! Nothing else is routed on 80: no SPA, no REST, no gRPC. Everything the
@@ -45,21 +39,8 @@ impl PlainHttp {
                 .expect("static 405 response");
         }
 
-        // The blob paths are answered here rather than redirected. See rule 2 in
-        // this module's comment.
-        if is_blob_path(req.uri().path()) {
-            return status_only(StatusCode::NOT_FOUND);
-        }
-
         redirect_to_https(&req)
     }
-}
-
-/// True for the blob store's two byte paths. The prefixes are
-/// `blob_proxy`'s, so the plaintext rule and the TLS route cannot come to
-/// disagree about which paths carry a token.
-fn is_blob_path(path: &str) -> bool {
-    path.starts_with(crate::blob_proxy::PATH_BLOB) || path.starts_with(crate::blob_proxy::PATH_UPLOAD)
 }
 
 /// `301` to the same path and query on `https://`, on the host the client
@@ -307,26 +288,26 @@ mod tests {
         }
     }
 
-    /// The blob paths are 404 on port 80, not 301: a redirect would put the
-    /// token in a Location header, which every intermediary logs.
+    /// The blob store's byte paths are not in 3.0 (tacplus-dev/operator#105):
+    /// `/b/*` and `/upload/*` are ordinary paths on port 80 now, redirected like
+    /// any other.
     #[tokio::test]
-    async fn blob_paths_are_404_on_port_80() {
+    async fn the_former_blob_paths_are_redirected_like_any_other() {
         let plain = PlainHttp;
-        for path in ["/b/sometoken", "/upload/sometoken", "/b/", "/upload/"] {
-            let response = plain.handle(request("GET", path)).await;
-            assert_eq!(
-                response.status(),
-                StatusCode::NOT_FOUND,
-                "{path} on port 80 must be 404"
-            );
-            assert!(
-                response.headers().get(header::LOCATION).is_none(),
-                "{path} must not be redirected — the Location header would carry the token"
-            );
+        for method in ["GET", "HEAD"] {
+            for path in ["/b/", "/b/sometoken", "/upload/", "/upload/sometoken"] {
+                let response = plain.handle(request(method, path)).await;
+                assert_eq!(
+                    response.status(),
+                    StatusCode::MOVED_PERMANENTLY,
+                    "{method} {path} on port 80 must be redirected"
+                );
+                assert_eq!(
+                    response.headers().get(header::LOCATION).unwrap(),
+                    &format!("https://console.example.com{path}"),
+                );
+            }
         }
-        // HEAD too: a client checking a blob URL over plaintext learns nothing.
-        let head = plain.handle(request("HEAD", "/b/sometoken")).await;
-        assert_eq!(head.status(), StatusCode::NOT_FOUND);
     }
 
     /// Every response off the TLS side carries HSTS, with the exact max-age,
