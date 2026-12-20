@@ -2,11 +2,10 @@
 
 TACPLUS := env_var_or_default("TACPLUS_BIN", "tacplus")
 # The fleet whose merged protos (build/proto) the gates build the console
-# against: fleet-seatrials 8f410de, its relock on kernel 61e8312 and oauth 7bc9ee7,
-# whose oauth.proto carries Auth.MintBoundSignIn and CallbackResponse.binding_pending
-# (oauth#67, kernel#26), the page's binding step (#19).
+# against: fleet-seatrials 19ae82a, with tenantecho d2f5238 (no REMOTE
+# durability since tacplus#1320) and the oauth binding step (#19).
 FLEET_REPO := "https://github.com/tacplus-dev/fleet-seatrials.git"
-FLEET_COMMIT := "8f410de1202c27f86b2b9a8dd0df0bea067bc445"
+FLEET_COMMIT := "19ae82afec48cec147b7f3ead06173513bb9fe9d"
 
 default: generate
 
